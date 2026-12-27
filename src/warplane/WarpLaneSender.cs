@@ -1,6 +1,10 @@
-// WarpLane Standalone Native Windows Sender (C# 5.0 / .NET Framework 4.x)
-// Compiles to ~35 KB zero-dependency WarpLane-Sender.exe via built-in csc.exe:
-//   csc.exe /optimize+ /target:exe /out:WarpLane-Sender.exe WarpLaneSender.cs
+// WarpLane Standalone Native Windows Sender v1.1.0 (C# 5.0 / .NET Framework 4.x)
+// Supports LAN/VPN mode AND Hardened Internet P2P (`--invite warp://1:...`) with:
+//   - TLS 1.3 + strict SHA-256 certificate pinning (MITM-proof)
+//   - Receiver handshake & approval wait + single-peer X-Client-Id
+//   - RTT-aware auto-stream tuning (8 / 12 / 16 parallel Keep-Alive streams)
+//   - 3-tier engine (WPL1 small batches, whole medium files, 16 MiB striped chunks)
+//   - Adaptive 32 KiB entropy-probed GZip + exact chunk resume + batched SHA-256 audit
 
 using System;
 using System.Collections.Concurrent;
@@ -9,8 +13,10 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Security;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 
@@ -150,6 +156,41 @@ namespace WarpLane {
         }
     }
 
+    internal class InviteInfo {
+        public string BaseUrl;
+        public string Token;
+        public string CertFingerprint;
+        public bool IsTls;
+
+        public static InviteInfo Parse(string code) {
+            string s = (code ?? "").Trim();
+            const string prefix = "warp://1:";
+            if (!s.StartsWith(prefix, StringComparison.Ordinal)) {
+                throw new ArgumentException("Invalid invite code (expected 'warp://1:...')");
+            }
+            string b64 = s.Substring(prefix.Length).Trim().Replace('-', '+').Replace('_', '/');
+            int pad = (4 - (b64.Length % 4)) % 4;
+            if (pad > 0) b64 += new string('=', pad);
+            string json = Encoding.UTF8.GetString(Convert.FromBase64String(b64));
+            var obj = (Dictionary<string, object>)MiniJson.Parse(json);
+            string host = Convert.ToString(obj["h"]).Trim('[', ']');
+            int port = Convert.ToInt32(obj["p"]);
+            string tok = Convert.ToString(obj["t"]);
+            bool tls = !obj.ContainsKey("s") || Convert.ToInt32(obj["s"]) != 0;
+            string fp = obj.ContainsKey("fp") ? Convert.ToString(obj["fp"]).Trim().ToLowerInvariant() : "";
+            if (tls && fp.Length != 64) {
+                throw new ArgumentException("TLS invite code missing valid 64-char SHA-256 certificate fingerprint.");
+            }
+            string fmtHost = host.Contains(":") ? "[" + host + "]" : host;
+            return new InviteInfo {
+                BaseUrl = (tls ? "https://" : "http://") + fmtHost + ":" + port,
+                Token = tok,
+                CertFingerprint = fp,
+                IsTls = tls
+            };
+        }
+    }
+
     internal class LocalFile {
         public string FullPath;
         public string RelPath;
@@ -195,7 +236,10 @@ namespace WarpLane {
         private readonly string _sourceRoot;
         private readonly string _baseUrl;
         private readonly string _token;
-        private readonly int _streams;
+        private readonly string _certPin;
+        private readonly string _clientId;
+        private int _streams;
+        private readonly bool _autoStreams;
         private readonly int _chunkUnit;
         private readonly bool _enableCompress;
 
@@ -211,18 +255,45 @@ namespace WarpLane {
         private string _fatalReason;
         private readonly object _consoleLock = new object();
 
-        public TurboSender(string sourceRoot, string serverUrl, string token, int streams, int chunkMB, bool enableCompress) {
+        public TurboSender(string sourceRoot, string serverUrl, string token, int streams, int chunkMB, bool enableCompress, string certPin) {
             _sourceRoot = Path.GetFullPath(sourceRoot).TrimEnd('\\', '/');
             _baseUrl = serverUrl.TrimEnd('/');
             _token = token;
-            _streams = Math.Max(1, Math.Min(32, streams));
+            _certPin = (certPin ?? "").Trim().ToLowerInvariant();
+            _clientId = Guid.NewGuid().ToString("N");
+            _autoStreams = (streams <= 0);
+            _streams = _autoStreams ? 8 : Math.Max(1, Math.Min(32, streams));
             _chunkUnit = Math.Max(4, Math.Min(64, chunkMB)) * 1024 * 1024;
             _enableCompress = enableCompress;
 
-            ServicePointManager.DefaultConnectionLimit = Math.Max(64, _streams * 4);
+            // Enable TLS 1.3 + TLS 1.2 on Windows 10/11 .NET Framework 4.x
+            try {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)12288 | (SecurityProtocolType)3072;
+            } catch {
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+            }
+
+            ServicePointManager.DefaultConnectionLimit = 64;
             ServicePointManager.Expect100Continue = false;
             ServicePointManager.UseNagleAlgorithm = false;
             ServicePointManager.MaxServicePointIdleTime = 120000;
+        }
+
+        private static bool ConstantTimeEquals(string a, string b) {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= (a[i] ^ b[i]);
+            return diff == 0;
+        }
+
+        private bool ValidatePinnedCertificate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors sslErrors) {
+            if (string.IsNullOrEmpty(_certPin)) {
+                return sslErrors == SslPolicyErrors.None;
+            }
+            if (cert == null) return false;
+            byte[] der = cert.GetRawCertData();
+            string actual = BytesToHex(Sha256Bytes(der, der.Length));
+            return ConstantTimeEquals(actual, _certPin);
         }
 
         private static string FormatBytes(double b) {
@@ -293,6 +364,10 @@ namespace WarpLane {
             req.Timeout = 120000;
             req.ReadWriteTimeout = 120000;
             req.Headers["X-Token"] = _token;
+            req.Headers["X-Client-Id"] = _clientId;
+            if (!string.IsNullOrEmpty(_certPin)) {
+                req.ServerCertificateValidationCallback = ValidatePinnedCertificate;
+            }
             return req;
         }
 
@@ -320,6 +395,62 @@ namespace WarpLane {
             using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
                 return sr.ReadToEnd();
             }
+        }
+
+        private double MeasureRttMs() {
+            var samples = new List<double>();
+            for (int i = 0; i < 4; i++) {
+                try {
+                    var sw = Stopwatch.StartNew();
+                    GetJson("/api/ping");
+                    sw.Stop();
+                    if (i > 0) samples.Add(sw.Elapsed.TotalMilliseconds); // skip TLS handshake warmup
+                } catch { }
+            }
+            if (samples.Count == 0) return 10.0;
+            samples.Sort();
+            return samples[samples.Count / 2];
+        }
+
+        private bool PerformHandshake(int fileCount, long totalBytes) {
+            string body = string.Format("{{\"files\":{0},\"total_bytes\":{1},\"client_id\":\"{2}\"}}", fileCount, totalBytes, _clientId);
+            byte[] raw = Encoding.UTF8.GetBytes(body);
+            bool printedWait = false;
+            var sw = Stopwatch.StartNew();
+
+            while (sw.Elapsed.TotalSeconds < 180) {
+                try {
+                    string resp = SendPayload("POST", "/api/handshake", raw, raw.Length, false, null);
+                    var obj = (Dictionary<string, object>)MiniJson.Parse(resp);
+                    string st = obj.ContainsKey("status") ? Convert.ToString(obj["status"]) : "approved";
+                    if (st == "approved") {
+                        if (printedWait) Console.WriteLine(" Approved!");
+                        return true;
+                    }
+                    if (st == "rejected") {
+                        Console.WriteLine("\nReceiver REJECTED the transfer.");
+                        return false;
+                    }
+                    if (!printedWait) {
+                        Console.Write("Waiting for receiver to approve transfer...");
+                        printedWait = true;
+                    }
+                    Thread.Sleep(1000);
+                } catch (WebException wex) {
+                    var resp = wex.Response as HttpWebResponse;
+                    if (resp != null && (int)resp.StatusCode == 403) {
+                        Console.WriteLine("\nTransfer rejected or session locked to another peer.");
+                        return false;
+                    }
+                    if (resp != null && (int)resp.StatusCode == 404) {
+                        // Backward compatibility with v1.0.0 LAN servers without /api/handshake
+                        return true;
+                    }
+                    throw;
+                }
+            }
+            Console.WriteLine("\nTimed out waiting for receiver approval.");
+            return false;
         }
 
         private List<LocalFile> ScanLocalFiles(out List<string> emptyDirs) {
@@ -400,6 +531,10 @@ namespace WarpLane {
                     msg = string.Format("HTTP {0}: {1}", code, resp.StatusDescription);
                 }
                 if (code == 401 || code == 403 || code == 507) return true;
+            }
+            if (wex.Status == WebExceptionStatus.TrustFailure) {
+                msg = "TLS CERTIFICATE PIN MISMATCH! Possible MITM attack.";
+                return true;
             }
             return false;
         }
@@ -548,13 +683,10 @@ namespace WarpLane {
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
             try {
                 Console.WriteLine("======================================================================");
-                Console.WriteLine("  WarpLane Native Sender v1.0.0  |  3-Tier Engine + Parallel Chunking");
+                Console.WriteLine("  WarpLane Native Sender v1.1.0  |  3-Tier Engine + TLS 1.3 P2P");
                 Console.WriteLine("======================================================================");
                 Console.WriteLine("  Source:      " + _sourceRoot);
-                Console.WriteLine("  Destination: " + _baseUrl);
-                Console.WriteLine("  Streams:     " + _streams + " parallel HTTP/1.1 Keep-Alive workers");
-                Console.WriteLine("  Chunk Size:  " + (_chunkUnit / (1024 * 1024)) + " MiB  |  Adaptive GZip: " + (_enableCompress ? "ON" : "OFF"));
-                Console.WriteLine("----------------------------------------------------------------------");
+                Console.WriteLine("  Destination: " + _baseUrl + (string.IsNullOrEmpty(_certPin) ? "" : " (TLS Pinned: " + _certPin.Substring(0, 16) + "...)"));
 
                 Console.Write("Scanning local folder... ");
                 List<string> emptyDirs;
@@ -563,8 +695,24 @@ namespace WarpLane {
                 for (int i = 0; i < localFiles.Count; i++) grandTotalBytes += localFiles[i].Size;
                 Console.WriteLine(string.Format("{0:N0} files ({1}), {2} empty dirs", localFiles.Count, FormatBytes(grandTotalBytes), emptyDirs.Count));
 
+                if (!PerformHandshake(localFiles.Count, grandTotalBytes)) {
+                    return 2;
+                }
+
+                if (_autoStreams) {
+                    double rtt = MeasureRttMs();
+                    if (rtt < 10.0) _streams = 8;
+                    else if (rtt <= 40.0) _streams = 12;
+                    else _streams = 16;
+                    Console.WriteLine(string.Format("  Auto-Tuned:  {0} streams (measured median RTT: {1:0.0} ms)", _streams, rtt));
+                } else {
+                    Console.WriteLine("  Streams:     " + _streams + " parallel Keep-Alive workers");
+                }
+                Console.WriteLine("  Chunk Size:  " + (_chunkUnit / (1024 * 1024)) + " MiB  |  Adaptive GZip: " + (_enableCompress ? "ON" : "OFF"));
+                Console.WriteLine("----------------------------------------------------------------------");
+
                 Console.Write("Querying server resume state... ");
-                string stateText = GetJson("/api/state?token=" + Uri.EscapeDataString(_token));
+                string stateText = GetJson("/api/state");
                 var stateObj = (Dictionary<string, object>)MiniJson.Parse(stateText);
                 var remoteCompleted = (Dictionary<string, object>)stateObj["completed"];
                 var remoteInProgress = (Dictionary<string, object>)stateObj["in_progress"];
@@ -717,6 +865,7 @@ namespace WarpLane {
 
                 if (queue.IsEmpty) {
                     Console.WriteLine("\nALL FILES ALREADY UP TO DATE! Nothing to transfer.");
+                    try { SendPayload("POST", "/api/complete", new byte[0], 0, false, null); } catch { }
                     return 0;
                 }
 
@@ -798,6 +947,7 @@ namespace WarpLane {
                     Console.WriteLine("Some items failed after max retries. Re-run to resume them!");
                     return 1;
                 }
+                try { SendPayload("POST", "/api/complete", new byte[0], 0, false, null); } catch { }
                 Console.WriteLine("TRANSFER COMPLETE! Every byte was SHA-256 verified on arrival.");
                 return 0;
             } finally {
@@ -813,6 +963,7 @@ namespace WarpLane {
                 Console.WriteLine("======================================================================");
                 List<string> emptyDirs;
                 var localFiles = ScanLocalFiles(out emptyDirs);
+                if (!PerformHandshake(localFiles.Count, 0)) return 2;
                 Console.WriteLine(string.Format("Auditing {0:N0} files against {1}...", localFiles.Count, _baseUrl));
 
                 var q = new ConcurrentQueue<LocalFile>(localFiles);
@@ -903,30 +1054,35 @@ namespace WarpLane {
 
     internal static class Program {
         private static void PrintUsage() {
-            Console.WriteLine("WarpLane Native Sender v1.0.0");
+            Console.WriteLine("WarpLane Native Sender v1.1.0");
             Console.WriteLine();
-            Console.WriteLine("Usage:");
-            Console.WriteLine("  WarpLane-Sender.exe --source <folder> --server <http://IP:8899> --token <token> [options]");
+            Console.WriteLine("Usage (Internet P2P — Recommended):");
+            Console.WriteLine("  WarpLane-Sender.exe --source <folder> --invite \"warp://1:...\"");
+            Console.WriteLine();
+            Console.WriteLine("Usage (LAN / VPN):");
+            Console.WriteLine("  WarpLane-Sender.exe --source <folder> --server <http://IP:8899> --token <token> [--streams 8]");
             Console.WriteLine();
             Console.WriteLine("Options:");
             Console.WriteLine("  -s, --source <path>    Local folder to send");
-            Console.WriteLine("  -u, --server <url>     WarpLane server URL (e.g. http://192.168.1.50:8899)");
-            Console.WriteLine("  -t, --token <token>    Access token shown by WarpLane Server");
-            Console.WriteLine("  -n, --streams <int>    Parallel HTTP/1.1 Keep-Alive streams (default: 8)");
+            Console.WriteLine("  -i, --invite <code>    One-time Warp Invite Code (warp://1:...) with pinned TLS 1.3");
+            Console.WriteLine("  -u, --server <url>     WarpLane LAN/VPN server URL");
+            Console.WriteLine("  -t, --token <token>    Access token (not needed when --invite is used)");
+            Console.WriteLine("      --cert-pin <hex>   Optional 64-hex SHA-256 TLS cert pin");
+            Console.WriteLine("  -n, --streams <int>    Parallel streams (0 = Auto RTT-tuned, default: 0 for invite, 8 for LAN)");
             Console.WriteLine("  -c, --chunk-mb <int>   Large-file chunk size in MiB (default: 16)");
             Console.WriteLine("      --no-compress      Disable adaptive GZip compression");
             Console.WriteLine("      --verify-only      Audit SHA-256 hashes without transferring");
             Console.WriteLine("      --verify-after     Run full SHA-256 audit immediately after transfer");
             Console.WriteLine("  -h, --help             Show this help message");
-            Console.WriteLine();
-            Console.WriteLine("Tip: Double-click WarpLane-Sender.exe with no arguments for interactive guided mode.");
         }
 
         public static int Main(string[] args) {
             string source = "";
+            string invite = "";
             string server = "";
             string token = "";
-            int streams = 8;
+            string certPin = "";
+            int streams = -1;
             int chunkMB = 16;
             bool noCompress = false;
             bool verifyOnly = false;
@@ -937,8 +1093,10 @@ namespace WarpLane {
                 string a = args[i];
                 if (a == "-h" || a == "--help") { PrintUsage(); return 0; }
                 else if ((a == "-s" || a == "--source") && i + 1 < args.Length) source = args[++i];
+                else if ((a == "-i" || a == "--invite") && i + 1 < args.Length) invite = args[++i];
                 else if ((a == "-u" || a == "--server") && i + 1 < args.Length) server = args[++i];
                 else if ((a == "-t" || a == "--token") && i + 1 < args.Length) token = args[++i];
+                else if (a == "--cert-pin" && i + 1 < args.Length) certPin = args[++i];
                 else if ((a == "-n" || a == "--streams") && i + 1 < args.Length) int.TryParse(args[++i], out streams);
                 else if ((a == "-c" || a == "--chunk-mb") && i + 1 < args.Length) int.TryParse(args[++i], out chunkMB);
                 else if (a == "--no-compress") noCompress = true;
@@ -949,25 +1107,45 @@ namespace WarpLane {
 
             if (interactive) {
                 Console.WriteLine("======================================================================");
-                Console.WriteLine("  WarpLane Native Sender v1.0.0 — Interactive Mode");
+                Console.WriteLine("  WarpLane Native Sender v1.1.0 — Interactive Mode");
                 Console.WriteLine("======================================================================");
                 Console.Write("Source folder (you can drag & drop folder here): ");
                 source = (Console.ReadLine() ?? "").Trim().Trim('"');
-                Console.Write("Server URL (e.g. http://192.168.1.50:8899):      ");
-                server = (Console.ReadLine() ?? "").Trim().TrimEnd('/');
-                if (!server.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !server.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
-                    server = "http://" + server;
+                Console.Write("Paste Warp Invite Code (warp://1:...) OR Server URL: ");
+                string target = (Console.ReadLine() ?? "").Trim().Trim('"');
+                if (target.StartsWith("warp://", StringComparison.OrdinalIgnoreCase)) {
+                    invite = target;
+                } else {
+                    server = target.TrimEnd('/');
+                    if (!server.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !server.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+                        server = "http://" + server;
+                    }
+                    Console.Write("Access Token: ");
+                    token = (Console.ReadLine() ?? "").Trim();
                 }
-                Console.Write("Access Token:                                    ");
-                token = (Console.ReadLine() ?? "").Trim();
-                Console.Write("Parallel Streams [8]:                            ");
+                Console.Write("Parallel Streams [Auto]: ");
                 string stIn = (Console.ReadLine() ?? "").Trim();
                 if (!string.IsNullOrEmpty(stIn)) int.TryParse(stIn, out streams);
                 Console.WriteLine();
             }
 
+            if (!string.IsNullOrEmpty(invite)) {
+                try {
+                    var inv = InviteInfo.Parse(invite);
+                    server = inv.BaseUrl;
+                    token = inv.Token;
+                    certPin = inv.CertFingerprint;
+                    if (streams < 0) streams = 0; // Auto RTT-tuned for Internet P2P!
+                } catch (Exception ex) {
+                    Console.Error.WriteLine("ERROR parsing invite code: " + ex.Message);
+                    return 1;
+                }
+            } else if (streams < 0) {
+                streams = 8;
+            }
+
             if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(server) || string.IsNullOrEmpty(token)) {
-                Console.Error.WriteLine("ERROR: --source, --server, and --token are required.");
+                Console.Error.WriteLine("ERROR: Provide --source and either --invite or (--server + --token).");
                 PrintUsage();
                 return 1;
             }
@@ -979,7 +1157,7 @@ namespace WarpLane {
 
             int rc = 0;
             try {
-                var sender = new TurboSender(source, server, token, streams, chunkMB, !noCompress);
+                var sender = new TurboSender(source, server, token, streams, chunkMB, !noCompress, certPin);
                 if (verifyOnly) {
                     rc = sender.RunVerifyOnly();
                 } else {

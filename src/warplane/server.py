@@ -1,16 +1,11 @@
-"""WarpLane Receiver Server — Multi-Tier High-Speed Transfer Engine & Web Dashboard.
+"""WarpLane Receiver Server — Multi-Tier High-Speed Transfer Engine & Hardened Internet P2P.
 
-Pure Python 3 standard library (zero external dependencies).
-Designed for ultra-fast, resumable, SHA-256 verified folder transfers across
-LAN, Wi-Fi, Tailscale, WireGuard, and Site-to-Site VPN links.
-
-Architecture:
-- Tier 1 (Small files < 2 MiB):   POST /api/upload-batch  (WPL1 binary bundles)
-- Tier 2 (Medium files 2-32 MiB): PUT  /api/upload-file   (single-stream atomic + SHA-256)
-- Tier 3 (Large files > 32 MiB):  PUT  /api/upload-chunk  (parallel 16 MiB striped chunks + resume)
-- Crash-safe SQLite WAL state store in <dest>/.warplane_staging/state.db
-- Adaptive GZip decompression (skips incompressible archives, accelerates text/raw assets)
-- Live throughput dashboard, 1/4/8/16-stream Speedtest, and browser drag-and-drop uploads
+Pure Python 3 standard library for LAN/VPN mode (zero external dependencies).
+Hardened Internet P2P Mode adds:
+- Ephemeral TLS 1.3 certificate + SHA-256 certificate pinning inside `warp://1:...` Invite Codes
+- Pure-stdlib UPnP IGD + NAT-PMP (RFC 6886) + IPv6 Direct with rolling 10-min leases & auto-teardown
+- Strict Split Surface: Localhost (127.0.0.1) Dashboard vs. Public TLS Binary-Only Transfer Port
+- Silent drop on bad auth / unknown paths, per-IP auto-ban, single-peer lock, and Receiver Accept/Reject Gate
 """
 
 from __future__ import annotations
@@ -29,6 +24,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import ssl
 import struct
 import sys
 import threading
@@ -39,6 +35,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from warplane import __version__
+from warplane.invite import encode_invite
+from warplane.nat import NatMappingSession, NatResult, pick_ephemeral_port
+from warplane.tls_util import EphemeralCert, create_server_ssl_context, generate_ephemeral_cert
 
 STAGING_DIR_NAME = ".warplane_staging"
 BATCH_MAGIC = b"WPL1"
@@ -48,9 +47,14 @@ STREAM_BUF_SIZE = 1024 * 1024          # 1 MiB socket read buffer
 MAX_SINGLE_PAYLOAD = 96 * 1024 * 1024  # 96 MiB safety cap per HTTP body
 SPEEDTEST_BUF = b"\x00" * (1024 * 1024)
 
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
 
 def get_resource_dir() -> Path:
-    """Resolve package resource directory for both source runs and PyInstaller one-file EXEs."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         meipass = Path(sys._MEIPASS)
         if (meipass / "warplane").is_dir():
@@ -66,7 +70,6 @@ def get_exe_dir() -> Path:
 
 
 def detect_local_ips() -> list[str]:
-    """Discover non-loopback local IPv4 addresses (LAN, Wi-Fi, VPN, Tailscale), primary first."""
     ips: list[str] = []
 
     def _add(ip: str) -> None:
@@ -75,7 +78,6 @@ def detect_local_ips() -> list[str]:
         if ip not in ips:
             ips.append(ip)
 
-    # 1. Primary outbound route IP (no packets actually transmitted over UDP connect)
     for target in (("1.1.1.1", 80), ("10.255.255.255", 1), ("192.168.1.1", 80)):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -84,7 +86,6 @@ def detect_local_ips() -> list[str]:
         except OSError:
             pass
 
-    # 2. All host interface IPv4 addresses via getaddrinfo
     try:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
@@ -95,9 +96,11 @@ def detect_local_ips() -> list[str]:
     return ips or ["127.0.0.1"]
 
 
-def load_or_create_token(config_file: Path, port: int, explicit_token: str | None = None) -> str:
+def load_or_create_token(config_file: Path, port: int, explicit_token: str | None = None, ephemeral: bool = False) -> str:
     if explicit_token:
         return explicit_token.strip()
+    if ephemeral:
+        return secrets.token_urlsafe(24)  # Fresh 192-bit one-time session secret
     if config_file.exists():
         try:
             data = json.loads(config_file.read_text(encoding="utf-8"))
@@ -108,10 +111,7 @@ def load_or_create_token(config_file: Path, port: int, explicit_token: str | Non
     tok = secrets.token_urlsafe(16)
     try:
         config_file.parent.mkdir(parents=True, exist_ok=True)
-        config_file.write_text(
-            json.dumps({"token": tok, "port": port}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        config_file.write_text(json.dumps({"token": tok, "port": port}, indent=2) + "\n", encoding="utf-8")
     except OSError:
         pass
     return tok
@@ -155,9 +155,127 @@ def prevent_windows_sleep(enable: bool) -> None:
         pass
 
 
-class DirCache:
-    """Cache created directories to minimize mkdir syscalls across thousands of files."""
+class SecurityGate:
+    """Rate limiting, IP auto-banning, single-peer session locking, and receiver transfer approval."""
 
+    MAX_FAILS_PER_IP = 5
+    MAX_GLOBAL_FAILS = 15
+
+    def __init__(self, require_approval: bool = False, on_pending_callback=None) -> None:
+        self._lock = threading.RLock()
+        self.require_approval = require_approval
+        self.on_pending_callback = on_pending_callback
+
+        self._fails_by_ip: dict[str, int] = collections.defaultdict(int)
+        self._banned_ips: set[str] = set()
+        self._global_fails = 0
+        self.lockdown = False
+
+        # Single-peer lock & approval state
+        self.locked_peer_ip: str | None = None
+        self.locked_client_id: str | None = None
+        self.approval_status: str = "approved" if not require_approval else "idle"  # idle | pending | approved | rejected
+        self.pending_request: dict | None = None
+        self.transfer_completed = False
+
+    def is_banned(self, ip: str) -> bool:
+        with self._lock:
+            return self.lockdown or (ip in self._banned_ips)
+
+    def record_auth_failure(self, ip: str) -> bool:
+        """Record bad auth / probing attempt. Returns True if IP or server was just banned."""
+        with self._lock:
+            self._fails_by_ip[ip] += 1
+            self._global_fails += 1
+            newly_banned = False
+            if self._fails_by_ip[ip] >= self.MAX_FAILS_PER_IP:
+                if ip not in self._banned_ips:
+                    self._banned_ips.add(ip)
+                    newly_banned = True
+            if self._global_fails >= self.MAX_GLOBAL_FAILS:
+                self.lockdown = True
+                newly_banned = True
+            return newly_banned
+
+    def register_handshake(self, peer_ip: str, client_id: str, file_count: int, total_bytes: int) -> tuple[bool, str]:
+        """Handle sender handshake. Returns (allowed, status_string)."""
+        notify_payload = None
+        with self._lock:
+            if self.locked_peer_ip is not None:
+                if peer_ip != self.locked_peer_ip or (self.locked_client_id and client_id != self.locked_client_id):
+                    return False, "locked_to_other_peer"
+                return True, self.approval_status
+
+            self.locked_peer_ip = peer_ip
+            self.locked_client_id = client_id or "default"
+
+            if not self.require_approval:
+                self.approval_status = "approved"
+                return True, "approved"
+
+            self.approval_status = "pending"
+            self.pending_request = {
+                "peer_ip": peer_ip,
+                "client_id": self.locked_client_id,
+                "files": file_count,
+                "total_bytes": total_bytes,
+                "total_h": format_bytes(total_bytes),
+                "requested_at": time.time(),
+            }
+            notify_payload = dict(self.pending_request)
+
+        if notify_payload and self.on_pending_callback:
+            try:
+                self.on_pending_callback(notify_payload)
+            except Exception:
+                pass
+        return True, "pending"
+
+    def set_decision(self, accept: bool) -> dict:
+        with self._lock:
+            if accept:
+                self.approval_status = "approved"
+            else:
+                self.approval_status = "rejected"
+                if self.locked_peer_ip:
+                    self._banned_ips.add(self.locked_peer_ip)
+            return self.snapshot()
+
+    def is_peer_authorized_for_transfer(self, peer_ip: str, client_id: str | None = None) -> bool:
+        with self._lock:
+            if self.lockdown or peer_ip in self._banned_ips:
+                return False
+            if not self.require_approval:
+                if self.locked_peer_ip is not None and peer_ip != self.locked_peer_ip:
+                    return False
+                return True
+            if self.approval_status != "approved":
+                return False
+            if self.locked_peer_ip is not None and peer_ip != self.locked_peer_ip:
+                return False
+            if self.locked_client_id and client_id and client_id != self.locked_client_id:
+                return False
+            return True
+
+    def mark_complete(self) -> None:
+        with self._lock:
+            self.transfer_completed = True
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "require_approval": self.require_approval,
+                "approval_status": self.approval_status,
+                "pending_request": dict(self.pending_request) if self.pending_request else None,
+                "locked_peer_ip": self.locked_peer_ip,
+                "banned_count": len(self._banned_ips),
+                "global_fails": self._global_fails,
+                "lockdown": self.lockdown,
+                "transfer_completed": self.transfer_completed,
+            }
+
+
+class DirCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._known: set[str] = set()
@@ -460,8 +578,6 @@ class TransferStateStore:
 
 
 class TransferTelemetry:
-    """Real-time throughput, compression savings, and active stream telemetry."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._buckets: dict[int, list[int]] = {}
@@ -558,7 +674,7 @@ class TransferTelemetry:
 
 
 class WarpLaneContext:
-    """Self-contained server runtime context (supports CLI, GUI, and multiple test instances)."""
+    """Self-contained server runtime context for LAN/VPN or Hardened Internet P2P mode."""
 
     def __init__(
         self,
@@ -569,14 +685,30 @@ class WarpLaneContext:
         config_file: Path | None = None,
         min_free_gb: float = 5.0,
         log_callback=None,
+        internet_mode: bool = False,
+        p2p_port: int | None = None,
+        require_approval: bool | None = None,
+        on_pending_callback=None,
+        use_upnp: bool = True,
+        external_host_override: str | None = None,
     ) -> None:
         self.upload_root = upload_root.resolve()
         self.host = host
         self.port = port
+        self.internet_mode = internet_mode
+        self.p2p_port = p2p_port or (pick_ephemeral_port() if internet_mode else port)
+        self.use_upnp = use_upnp
+        self.external_host_override = (external_host_override or "").strip()
+
         self.staging_dir = self.upload_root / STAGING_DIR_NAME
         self.db_path = self.staging_dir / "state.db"
         self.config_file = config_file or (Path.cwd() / "warplane_config.json")
-        self.token = load_or_create_token(self.config_file, port, explicit_token=token)
+        self.token = load_or_create_token(
+            self.config_file,
+            port,
+            explicit_token=token,
+            ephemeral=internet_mode and not bool(token),
+        )
         self.min_free_bytes = int(max(0.1, min_free_gb) * (1024 ** 3))
         self.resource_dir = get_resource_dir()
         self.exe_dir = get_exe_dir()
@@ -589,6 +721,16 @@ class WarpLaneContext:
         self.state = TransferStateStore(self.upload_root, self.staging_dir, self.db_path)
         self.telemetry = TransferTelemetry()
         self.local_ips = detect_local_ips()
+
+        need_approval = internet_mode if require_approval is None else require_approval
+        self.security = SecurityGate(require_approval=need_approval, on_pending_callback=on_pending_callback)
+
+        # Internet P2P runtime artifacts (initialized on server start)
+        self.ephemeral_cert: EphemeralCert | None = None
+        self.nat_session: NatMappingSession | None = None
+        self.nat_result: NatResult | None = None
+        self.invite_code: str = ""
+        self.ipv6_invite_code: str = ""
 
     def log(self, msg: str) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -605,11 +747,19 @@ class WarpLaneContext:
         norm = rel_path.replace("\\", "/").lstrip("/")
         if not norm:
             raise ValueError("Empty path")
+        if any(ord(ch) < 32 for ch in norm):
+            raise ValueError("Control characters forbidden in path")
         parts = [p for p in norm.split("/") if p not in ("", ".")]
         if not parts:
             raise ValueError("Empty path")
-        if any(p == ".." or ":" in p for p in parts):
-            raise ValueError("Invalid path traversal")
+        for p in parts:
+            if p == ".." or ":" in p:
+                raise ValueError("Invalid path traversal or alternate data stream")
+            if p.endswith(" ") or p.endswith("."):
+                raise ValueError(f"Unsafe trailing dot/space in path segment: {p!r}")
+            stem = p.split(".", 1)[0].upper()
+            if stem in WINDOWS_RESERVED_NAMES:
+                raise ValueError(f"Reserved Windows device name forbidden: {p!r}")
         if parts[0].lower() == STAGING_DIR_NAME.lower():
             raise ValueError("Reserved staging directory")
         canonical_rel = "/".join(parts)
@@ -631,11 +781,22 @@ class WarpLaneContext:
         return None
 
     def close(self) -> None:
+        if self.nat_session is not None:
+            try:
+                self.nat_session.close()
+            except Exception:
+                pass
+            self.nat_session = None
+        if self.ephemeral_cert is not None:
+            try:
+                self.ephemeral_cert.cleanup()
+            except Exception:
+                pass
+            self.ephemeral_cert = None
         self.state.close()
 
 
 def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
-    # Offer all detected LAN/VPN IPs + the Host header used to open the page
     candidate_hosts: list[str] = []
     if request_host:
         candidate_hosts.append(request_host)
@@ -646,17 +807,61 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
     default_host = candidate_hosts[0]
     has_sender_exe = ctx.find_sender_exe() is not None
 
+    internet_card_html = ""
+    if ctx.internet_mode:
+        nat_details = html.escape(ctx.nat_result.details) if ctx.nat_result else "TLS 1.3 Ephemeral Listener"
+        nat_warn = (
+            f'<div class="warn-box">{html.escape(ctx.nat_result.warning)}</div>'
+            if (ctx.nat_result and ctx.nat_result.warning)
+            else ""
+        )
+        fp_short = (ctx.ephemeral_cert.fingerprint_sha256[:20] + "...") if ctx.ephemeral_cert else "--"
+        ipv6_block = ""
+        if ctx.ipv6_invite_code:
+            ipv6_block = (
+                '<div class="status" style="margin-top:8px;"><b>Direct IPv6 Invite Code:</b></div>'
+                f'<pre id="invite-v6">{html.escape(ctx.ipv6_invite_code)}</pre>'
+                '<button class="btn2" onclick="copyEl(\'invite-v6\', this)">Copy IPv6 Invite</button>'
+            )
+        internet_card_html = f"""
+  <div class="card" style="border-color:#059669;">
+    <h2>Internet P2P Mode Active <span class="badge">TLS 1.3 Pinned &bull; Port {ctx.p2p_port}</span></h2>
+    <div class="sub">
+      {nat_details} &bull; Cert Pin: <code>{html.escape(fp_short)}</code><br>
+      <b>Security Split Surface:</b> This dashboard is bound strictly to <code>127.0.0.1</code>.
+      The public port accepts <b>only</b> authenticated TLS 1.3 binary transfers (silent drop + auto-ban + single-peer lock).
+    </div>
+    {nat_warn}
+    <div id="approval-box" style="display:none; margin-top:12px; padding:14px; border-radius:10px; background:#1e293b; border:1px solid #f59e0b;">
+      <div style="font-weight:700; color:#fbbf24; margin-bottom:6px;">Incoming Internet Transfer Request</div>
+      <div id="approval-text" style="margin-bottom:10px; font-size:0.9rem;"></div>
+      <div class="row">
+        <button class="btn-ok" onclick="decideTransfer(true)">Accept Transfer</button>
+        <button style="background:#dc2626;" onclick="decideTransfer(false)">Reject &amp; Block Peer</button>
+      </div>
+    </div>
+    <div class="status" style="margin-top:10px;"><b>One-Time Warp Invite Code</b> (send this privately via WhatsApp/Discord/Signal):</div>
+    <pre id="invite-main">{html.escape(ctx.invite_code)}</pre>
+    <div class="row">
+      <button class="btn-ok" onclick="copyEl('invite-main', this)">Copy Warp Invite Code</button>
+      <button class="btn2" onclick="copyEl('invite-cli', this)">Copy Sender CLI Command</button>
+    </div>
+    <pre id="invite-cli">WarpLane-Sender.exe --source "D:\\FolderToSend" --invite "{html.escape(ctx.invite_code)}"</pre>
+    {ipv6_block}
+  </div>
+"""
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WarpLane v{html.escape(__version__)} — High-Speed Transfer Dashboard</title>
+<title>WarpLane v{html.escape(__version__)} — Transfer Dashboard</title>
 <style>
   :root {{
     --bg: #080d16; --card: #101826; --card2: #0b111c; --border: #1f2d44;
     --text: #e6edf3; --muted: #8b9bb4; --accent: #3b82f6; --accent2: #10b981;
-    --purple: #8b5cf6; --warn: #f59e0b; --danger: #ef4444;
+    --warn: #f59e0b; --danger: #ef4444;
   }}
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 20px 16px 56px; }}
@@ -665,6 +870,7 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
   h1 {{ margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }}
   .badge {{ display: inline-block; padding: 3px 9px; border-radius: 99px; font-size: 0.74rem; font-weight: 600; background: #10b98122; color: var(--accent2); border: 1px solid #10b98155; vertical-align: middle; margin-left: 6px; }}
   .sub {{ color: var(--muted); font-size: 0.88rem; margin-top: 4px; }}
+  .warn-box {{ margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #78350f44; border: 1px solid #f59e0b88; color: #fde68a; font-size: 0.85rem; }}
   .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }}
   .card h2 {{ margin: 0 0 12px; font-size: 1.06rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }}
   .grid4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 10px 0; }}
@@ -673,7 +879,7 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
   .metric .label {{ color: var(--muted); font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.05em; }}
   .metric .val {{ font-size: 1.38rem; font-weight: 700; margin-top: 4px; color: var(--accent2); }}
   .metric .subv {{ font-size: 0.76rem; color: var(--muted); margin-top: 2px; }}
-  button {{ background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-size: 0.86rem; font-weight: 600; cursor: pointer; transition: filter 0.15s; }}
+  button {{ background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-size: 0.86rem; font-weight: 600; cursor: pointer; }}
   button:hover {{ filter: brightness(1.1); }}
   button:disabled {{ opacity: 0.5; cursor: wait; }}
   .btn2 {{ background: #1a2538; border: 1px solid var(--border); }}
@@ -696,7 +902,7 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
   th {{ color: var(--muted); }}
   canvas {{ width: 100%; height: 84px; background: var(--card2); border: 1px solid var(--border); border-radius: 8px; display: block; margin-top: 10px; }}
   .pill {{ display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 0.73rem; background: #1e293b; color: #93c5fd; margin: 2px 4px 2px 0; }}
-  .dropzone {{ border: 2px dashed var(--border); border-radius: 10px; padding: 22px; text-align: center; background: var(--card2); transition: border-color 0.2s, background 0.2s; }}
+  .dropzone {{ border: 2px dashed var(--border); border-radius: 10px; padding: 22px; text-align: center; background: var(--card2); }}
   .dropzone.drag {{ border-color: var(--accent2); background: #10b98112; }}
   @media (max-width: 720px) {{ .grid4, .grid3 {{ grid-template-columns: repeat(2, 1fr); }} }}
 </style>
@@ -710,6 +916,8 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
     </div>
     <div class="row" id="ip-selector"></div>
   </div>
+
+  {internet_card_html}
 
   <div class="card">
     <h2>Live Transfer Monitor <span class="status" id="live-streams" style="margin:0;">0 active streams</span></h2>
@@ -728,14 +936,15 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
   </div>
 
   <div class="card">
-    <h2>1. High-Speed Folder Push (Run on Sender PC)</h2>
+    <h2>1. LAN / VPN Folder Push (Local Network)</h2>
     <div class="row" style="margin-bottom:10px;">
       <label class="status" style="margin:0;">Source folder on sender:</label>
       <input type="text" id="src-path" value="D:\\FolderToSend" style="width:260px;" oninput="updateCommands()">
       <label class="status" style="margin:0;">Streams:</label>
       <select id="cmd-streams" onchange="updateCommands()">
+        <option value="0">Auto (RTT-Tuned)</option>
         <option value="4">4</option>
-        <option value="8" selected>8 (Recommended)</option>
+        <option value="8" selected>8</option>
         <option value="12">12</option>
         <option value="16">16</option>
       </select>
@@ -746,37 +955,29 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
       <button class="tab" onclick="showTab('py', this)">macOS / Linux / Python 3</button>
       <button class="tab" onclick="showTab('verify', this)">SHA-256 Audit</button>
     </div>
-
     <div id="pane-ps" class="tab-pane active">
-      <div class="status">Zero installs, no admin rights needed. Runs native compiled .NET multi-threading inside PowerShell 5.1+:</div>
       <pre id="cmd-ps"></pre>
       <button onclick="copyEl('cmd-ps', this)">Copy PowerShell Command</button>
     </div>
-
     <div id="pane-exe" class="tab-pane">
-      <div class="status">Uses the tiny (~35 KB) native <code>WarpLane-Sender.exe</code> binary:</div>
       <pre id="cmd-exe"></pre>
       <div class="row">
         <button onclick="copyEl('cmd-exe', this)">Copy EXE Command</button>
         <a id="dl-exe-link" style="display:{'inline-block' if has_sender_exe else 'none'}; text-decoration:none;"><button class="btn-ok" type="button">Download WarpLane-Sender.exe</button></a>
       </div>
     </div>
-
     <div id="pane-py" class="tab-pane">
-      <div class="status">Pure Python 3 stdlib (zero pip packages). Works on macOS, Linux, and Windows:</div>
       <pre id="cmd-py"></pre>
       <button onclick="copyEl('cmd-py', this)">Copy Python Command</button>
     </div>
-
     <div id="pane-verify" class="tab-pane">
-      <div class="status">Optional end-to-end disk-to-disk SHA-256 verification after transfer completes:</div>
       <pre id="cmd-verify"></pre>
       <button onclick="copyEl('cmd-verify', this)">Copy Audit Command</button>
     </div>
   </div>
 
   <div class="card">
-    <h2>2. Quick Browser Upload (Any Device)</h2>
+    <h2>2. Quick Browser Upload</h2>
     <div id="dropzone" class="dropzone">
       <div style="font-weight:600; margin-bottom:6px;">Drag &amp; drop files here, or pick files / a folder</div>
       <div class="row" style="justify-content:center; margin-top:8px;">
@@ -785,27 +986,27 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
       </div>
       <input type="file" id="file-picker" multiple style="display:none" onchange="uploadBrowserFiles(this.files)">
       <input type="file" id="dir-picker" webkitdirectory directory multiple style="display:none" onchange="uploadBrowserFiles(this.files)">
-      <div class="status" id="up-status">Ready (best for quick files; use CLI above for 10+ GB folders)</div>
+      <div class="status" id="up-status">Ready</div>
       <div class="bar"><div id="up-bar"></div></div>
     </div>
   </div>
 
   <div class="card">
-    <h2>3. Multi-Stream Network Speedtest</h2>
+    <h2>3. Multi-Stream Network Speedtest (LAN / VPN)</h2>
     <div class="grid3">
       <div class="metric"><div class="label">Ping (Median)</div><div class="val" id="m-ping">-- ms</div></div>
-      <div class="metric"><div class="label">Download (From Host)</div><div class="val" id="m-dl">-- Mbps</div></div>
-      <div class="metric"><div class="label">Upload (To Host)</div><div class="val" id="m-ul">-- Mbps</div></div>
+      <div class="metric"><div class="label">Download</div><div class="val" id="m-dl">-- Mbps</div></div>
+      <div class="metric"><div class="label">Upload</div><div class="val" id="m-ul">-- Mbps</div></div>
     </div>
     <div class="row">
       <select id="st-streams">
-        <option value="1">1 Stream (Single TCP)</option>
+        <option value="1">1 Stream</option>
         <option value="4">4 Parallel Streams</option>
-        <option value="8" selected>8 Parallel Streams (Recommended)</option>
+        <option value="8" selected>8 Parallel Streams</option>
         <option value="16">16 Parallel Streams</option>
       </select>
       <button id="btn-test" onclick="runSpeedtest()">Run Speedtest</button>
-      <span class="status" id="st-status" style="margin:0;">In-memory test (zero disk wear) — tune stream count for your LAN/VPN</span>
+      <span class="status" id="st-status" style="margin:0;">In-memory test (zero disk wear)</span>
     </div>
     <div class="bar"><div id="st-bar"></div></div>
   </div>
@@ -832,19 +1033,13 @@ function initIpSelector() {{
   ).join('');
   updateCommands();
 }}
-
-function selectHost(h) {{
-  activeHost = h;
-  initIpSelector();
-}}
-
+function selectHost(h) {{ activeHost = h; initIpSelector(); }}
 function showTab(name, btn) {{
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
   btn.classList.add('active');
   document.getElementById('pane-' + name).classList.add('active');
 }}
-
 function updateCommands() {{
   const base = 'http://' + activeHost;
   const src = document.getElementById('src-path').value || 'D:\\\\FolderToSend';
@@ -862,58 +1057,51 @@ function updateCommands() {{
   const dlLink = document.getElementById('dl-exe-link');
   if (dlLink) dlLink.href = base + '/WarpLane-Sender.exe?token=' + encodeURIComponent(TOKEN);
 }}
-
 function fmtBytes(b) {{
   const u = ['B','KB','MB','GB','TB'];
   let i = 0, v = b;
   while (v >= 1024 && i < u.length - 1) {{ v /= 1024; i++; }}
   return v.toFixed(i === 0 ? 0 : 2) + ' ' + u[i];
 }}
-
 function copyEl(id, btn) {{
   const txt = document.getElementById(id).textContent;
   navigator.clipboard.writeText(txt).then(() => {{
-    const old = btn.textContent;
-    btn.textContent = 'Copied!';
+    const old = btn.textContent; btn.textContent = 'Copied!';
     setTimeout(() => btn.textContent = old, 1500);
   }});
 }}
-
+async function decideTransfer(accept) {{
+  await fetch('/api/approve', {{
+    method: 'POST',
+    headers: {{ 'X-Token': TOKEN, 'Content-Type': 'application/json' }},
+    body: JSON.stringify({{ accept }})
+  }});
+  pollStatus();
+}}
 function drawSpark(hist) {{
-  const c = document.getElementById('spark');
-  const ctx = c.getContext('2d');
-  const w = c.width, h = c.height;
+  const c = document.getElementById('spark'), ctx = c.getContext('2d'), w = c.width, h = c.height;
   ctx.clearRect(0, 0, w, h);
   const maxV = Math.max(20, ...hist) * 1.15;
-  ctx.strokeStyle = '#1e293b';
-  ctx.lineWidth = 1;
-  for (let i = 1; i <= 3; i++) {{
-    const y = (h / 4) * i;
-    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-  }}
+  ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {{ const y = (h / 4) * i; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }}
   ctx.beginPath();
   hist.forEach((v, i) => {{
     const x = (i / Math.max(1, hist.length - 1)) * w;
     const y = h - (v / maxV) * (h - 8) - 4;
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   }});
-  ctx.strokeStyle = '#10b981';
-  ctx.lineWidth = 2.2;
-  ctx.stroke();
+  ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2.2; ctx.stroke();
   ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, 'rgba(16,185,129,0.28)');
-  grad.addColorStop(1, 'rgba(16,185,129,0.0)');
-  ctx.fillStyle = grad;
-  ctx.fill();
+  grad.addColorStop(0, 'rgba(16,185,129,0.28)'); grad.addColorStop(1, 'rgba(16,185,129,0.0)');
+  ctx.fillStyle = grad; ctx.fill();
 }}
-
 async function pollStatus() {{
   try {{
     const r = await fetch('/api/status?token=' + encodeURIComponent(TOKEN));
     if (!r.ok) return;
     const d = await r.json();
-    const t = d.telemetry, s = d.storage;
+    const t = d.telemetry, s = d.storage, sec = d.security || {{}};
     document.getElementById('lv-mbps').textContent = t.raw_mbps.toFixed(1) + ' Mbps';
     document.getElementById('lv-mbs').textContent = t.raw_mbs.toFixed(2) + ' MiB/s (Peak ' + t.peak_mbps.toFixed(1) + ' Mbps)';
     document.getElementById('lv-bytes').textContent = fmtBytes(s.total_received_bytes);
@@ -921,46 +1109,46 @@ async function pollStatus() {{
     document.getElementById('lv-saved').textContent = fmtBytes(t.compression_saved_bytes);
     document.getElementById('lv-wire').textContent = 'Wire: ' + t.wire_mbps.toFixed(1) + ' Mbps';
     document.getElementById('lv-free').textContent = d.free_gb.toFixed(1) + ' GB';
-    document.getElementById('lv-err').textContent = t.session_errors + ' errors | ' + t.session_batches + ' batches';
+    document.getElementById('lv-err').textContent = t.session_errors + ' errors | ' + (sec.banned_count || 0) + ' banned IPs';
     document.getElementById('live-streams').textContent = t.active_streams + ' active stream(s)';
     drawSpark(t.history_mbps || []);
 
+    const abox = document.getElementById('approval-box');
+    if (abox) {{
+      if (sec.approval_status === 'pending' && sec.pending_request) {{
+        const pr = sec.pending_request;
+        abox.style.display = 'block';
+        document.getElementById('approval-text').textContent =
+          'Peer ' + pr.peer_ip + ' wants to send ' + pr.files.toLocaleString() + ' files (' + pr.total_h + ').';
+      }} else {{
+        abox.style.display = 'none';
+      }}
+    }}
+
     const tags = document.getElementById('active-tags');
     tags.innerHTML = (t.active || []).map(a => '<span class="pill">[' + a.tier + '] ' + a.label.replace(/</g,'&lt;') + '</span>').join('');
-
-    const wrap = document.getElementById('inprog-wrap');
-    const body = document.getElementById('inprog-body');
+    const wrap = document.getElementById('inprog-wrap'), body = document.getElementById('inprog-body');
     if (s.in_progress && s.in_progress.length) {{
       wrap.style.display = 'block';
       body.innerHTML = s.in_progress.map(f =>
         '<tr><td>' + f.path.replace(/</g,'&lt;') + '</td><td>' + f.size_h + '</td><td>' + f.done_chunks + '/' + f.total_chunks +
         ' (' + f.pct + '%)</td><td><div class="bar" style="margin:0;"><div style="width:' + f.pct + '%"></div></div></td></tr>'
       ).join('');
-    }} else {{
-      wrap.style.display = 'none';
-    }}
+    }} else {{ wrap.style.display = 'none'; }}
   }} catch (e) {{}}
 }}
-
 const dz = document.getElementById('dropzone');
 dz.addEventListener('dragover', e => {{ e.preventDefault(); dz.classList.add('drag'); }});
 dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
 dz.addEventListener('drop', e => {{
-  e.preventDefault();
-  dz.classList.remove('drag');
-  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {{
-    uploadBrowserFiles(e.dataTransfer.files);
-  }}
+  e.preventDefault(); dz.classList.remove('drag');
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) uploadBrowserFiles(e.dataTransfer.files);
 }});
-
 async function uploadBrowserFiles(fileList) {{
-  const files = Array.from(fileList || []);
-  if (!files.length) return;
-  const st = document.getElementById('up-status');
-  const bar = document.getElementById('up-bar');
+  const files = Array.from(fileList || []); if (!files.length) return;
+  const st = document.getElementById('up-status'), bar = document.getElementById('up-bar');
   const totalBytes = files.reduce((a, f) => a + f.size, 0);
-  let doneBytes = 0;
-  const t0 = performance.now();
+  let doneBytes = 0; const t0 = performance.now();
   try {{
     for (let i = 0; i < files.length; i++) {{
       const f = files[i];
@@ -972,12 +1160,10 @@ async function uploadBrowserFiles(fileList) {{
         xhr.setRequestHeader('X-Token', TOKEN);
         xhr.upload.onprogress = ev => {{
           if (ev.lengthComputable) {{
-            const cur = doneBytes + ev.loaded;
-            const pct = totalBytes > 0 ? (cur / totalBytes) * 100 : 100;
+            const cur = doneBytes + ev.loaded, pct = totalBytes > 0 ? (cur / totalBytes) * 100 : 100;
             const sec = Math.max(0.1, (performance.now() - t0) / 1000);
-            const mbps = (cur * 8 / sec / 1e6).toFixed(1);
             bar.style.width = pct.toFixed(1) + '%';
-            st.textContent = 'Uploading (' + (i + 1) + '/' + files.length + ') ' + rel + ' — ' + pct.toFixed(1) + '% (' + mbps + ' Mbps)';
+            st.textContent = 'Uploading (' + (i + 1) + '/' + files.length + ') ' + rel + ' — ' + pct.toFixed(1) + '% (' + (cur * 8 / sec / 1e6).toFixed(1) + ' Mbps)';
           }}
         }};
         xhr.onload = () => xhr.status < 300 ? resolve() : reject('HTTP ' + xhr.status);
@@ -989,97 +1175,50 @@ async function uploadBrowserFiles(fileList) {{
     bar.style.width = '100%';
     st.textContent = 'Uploaded ' + files.length + ' file(s) (' + fmtBytes(totalBytes) + ') successfully!';
     refreshFiles();
-  }} catch (err) {{
-    st.textContent = 'Upload failed: ' + err;
-  }}
+  }} catch (err) {{ st.textContent = 'Upload failed: ' + err; }}
 }}
-
 async function runSpeedtest() {{
-  const btn = document.getElementById('btn-test');
-  const st = document.getElementById('st-status');
-  const bar = document.getElementById('st-bar');
-  const streams = parseInt(document.getElementById('st-streams').value, 10) || 8;
-  const perMB = streams >= 8 ? 16 : 32;
-  btn.disabled = true;
-  document.getElementById('m-ping').textContent = '...';
-  document.getElementById('m-dl').textContent = '...';
-  document.getElementById('m-ul').textContent = '...';
-  bar.style.width = '5%';
+  const btn = document.getElementById('btn-test'), st = document.getElementById('st-status'), bar = document.getElementById('st-bar');
+  const streams = parseInt(document.getElementById('st-streams').value, 10) || 8, perMB = streams >= 8 ? 16 : 32;
+  btn.disabled = true; bar.style.width = '5%';
   try {{
-    st.textContent = 'Measuring latency...';
     let times = [];
-    for (let i = 0; i < 7; i++) {{
-      const t0 = performance.now();
-      await fetch('/speedtest/ping?t=' + Date.now() + i, {{ cache: 'no-store' }});
-      times.push(performance.now() - t0);
-    }}
+    for (let i = 0; i < 7; i++) {{ const t0 = performance.now(); await fetch('/speedtest/ping?t=' + Date.now() + i, {{ cache: 'no-store' }}); times.push(performance.now() - t0); }}
     times.sort((a, b) => a - b);
-    const jitter = (times[times.length - 1] - times[0]).toFixed(1);
-    document.getElementById('m-ping').textContent = times[3].toFixed(1) + ' ms (±' + jitter + ')';
+    document.getElementById('m-ping').textContent = times[3].toFixed(1) + ' ms (±' + (times[times.length - 1] - times[0]).toFixed(1) + ')';
     bar.style.width = '20%';
-
-    const totalBytes = streams * perMB * 1048576;
-    st.textContent = 'Testing download (' + streams + 'x' + perMB + ' MB)...';
-    let dlBytes = 0;
-    const d0 = performance.now();
+    const totalBytes = streams * perMB * 1048576; let dlBytes = 0; const d0 = performance.now();
     await Promise.all(Array.from({{ length: streams }}, async (_, idx) => {{
       const dResp = await fetch('/speedtest/download?mb=' + perMB + '&s=' + idx + '&t=' + Date.now(), {{ cache: 'no-store' }});
       const reader = dResp.body.getReader();
-      while (true) {{
-        const {{ done, value }} = await reader.read();
-        if (done) break;
-        dlBytes += value.byteLength;
-        bar.style.width = (20 + Math.min(40, (dlBytes / totalBytes) * 40)).toFixed(1) + '%';
-      }}
+      while (true) {{ const {{ done, value }} = await reader.read(); if (done) break; dlBytes += value.byteLength; bar.style.width = (20 + Math.min(40, (dlBytes / totalBytes) * 40)).toFixed(1) + '%'; }}
     }}));
     const dlMbps = (dlBytes * 8) / ((performance.now() - d0) / 1000) / 1e6;
     document.getElementById('m-dl').textContent = dlMbps.toFixed(1) + ' Mbps';
-
-    st.textContent = 'Testing upload (' + streams + 'x' + perMB + ' MB)...';
-    const buf = new Uint8Array(perMB * 1048576);
-    const u0 = performance.now();
-    await Promise.all(Array.from({{ length: streams }}, async () => {{
-      await fetch('/speedtest/upload', {{ method: 'POST', headers: {{ 'X-Token': TOKEN }}, body: buf }});
-    }}));
+    const buf = new Uint8Array(perMB * 1048576); const u0 = performance.now();
+    await Promise.all(Array.from({{ length: streams }}, async () => {{ await fetch('/speedtest/upload', {{ method: 'POST', headers: {{ 'X-Token': TOKEN }}, body: buf }}); }}));
     const ulMbps = (totalBytes * 8) / ((performance.now() - u0) / 1000) / 1e6;
     document.getElementById('m-ul').textContent = ulMbps.toFixed(1) + ' Mbps';
     bar.style.width = '100%';
     st.textContent = streams + '-stream complete: ~' + (dlMbps / 8).toFixed(1) + ' MB/s down, ~' + (ulMbps / 8).toFixed(1) + ' MB/s up';
-  }} catch (e) {{
-    st.textContent = 'Error: ' + e;
-  }} finally {{
-    btn.disabled = false;
-  }}
+  }} catch (e) {{ st.textContent = 'Error: ' + e; }} finally {{ btn.disabled = false; }}
 }}
-
 async function refreshFiles() {{
   try {{
     const r = await fetch('/api/files?token=' + encodeURIComponent(TOKEN) + '&limit=100');
     const d = await r.json();
     document.getElementById('disk-info').textContent = 'Total on disk: ' + d.total_count.toLocaleString() + ' files | Free: ' + d.free_gb.toFixed(1) + ' GB';
     const tb = document.getElementById('file-list');
-    if (!d.files.length) {{
-      tb.innerHTML = '<tr><td colspan="2" style="color:#8b9bb4;">No files received yet.</td></tr>';
-      return;
-    }}
+    if (!d.files.length) {{ tb.innerHTML = '<tr><td colspan="2" style="color:#8b9bb4;">No files received yet.</td></tr>'; return; }}
     tb.innerHTML = d.files.map(f => '<tr><td>' + f.path.replace(/</g,'&lt;') + '</td><td>' + f.size_h + '</td></tr>').join('');
-  }} catch (e) {{
-    document.getElementById('disk-info').textContent = 'Error loading list';
-  }}
+  }} catch (e) {{}}
 }}
-
 async function cleanupStaging() {{
-  if (!confirm('Remove temporary .part/.tmp staging files? Only do this after active transfers complete.')) return;
+  if (!confirm('Remove temporary .part/.tmp staging files?')) return;
   const r = await fetch('/api/cleanup-staging', {{ method: 'POST', headers: {{ 'X-Token': TOKEN }} }});
-  const d = await r.json();
-  alert(d.message || d.error || 'Done');
-  pollStatus();
+  const d = await r.json(); alert(d.message || d.error || 'Done'); pollStatus();
 }}
-
-initIpSelector();
-setInterval(pollStatus, 1500);
-pollStatus();
-refreshFiles();
+initIpSelector(); setInterval(pollStatus, 1500); pollStatus(); refreshFiles();
 </script>
 </body>
 </html>
@@ -1091,22 +1230,47 @@ class TurboHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, server_address, RequestHandlerClass, ctx: WarpLaneContext):
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        ctx: WarpLaneContext,
+        public_p2p: bool = False,
+        ssl_context: ssl.SSLContext | None = None,
+    ):
         self.ctx = ctx
+        self.public_p2p = public_p2p
+        self.ssl_context = ssl_context
         super().__init__(server_address, RequestHandlerClass)
 
-    def process_request(self, request, client_address):
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.public_p2p and self.ctx.security.is_banned(addr[0]):
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise ConnectionAbortedError("Banned peer dropped")
+        return sock, addr
+
+    def process_request_thread(self, request, client_address):
         try:
             request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             request.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             request.settimeout(180.0)
-        except OSError:
+            if self.ssl_context is not None:
+                request = self.ssl_context.wrap_socket(request, server_side=True)
+            self.finish_request(request, client_address)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, ssl.SSLError, OSError):
             pass
-        super().process_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
-        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)):
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, ssl.SSLError)):
             return
         super().handle_error(request, client_address)
 
@@ -1119,6 +1283,19 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
     def ctx(self) -> WarpLaneContext:
         return self.server.ctx  # type: ignore[attr-defined]
 
+    @property
+    def is_public_p2p(self) -> bool:
+        return bool(getattr(self.server, "public_p2p", False))
+
+    def version_string(self) -> str:
+        # Suppress server version fingerprinting on public P2P listeners
+        return "" if self.is_public_p2p else f"WarpLane/{__version__}"
+
+    def send_header(self, keyword, value):
+        if self.is_public_p2p and keyword.lower() == "server":
+            return
+        super().send_header(keyword, value)
+
     def log_message(self, fmt, *args):
         msg = fmt % args
         if any(
@@ -1130,18 +1307,58 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
                 "/api/upload-file",
                 "/api/verify-file",
                 "/api/verify-batch",
+                "/api/handshake",
             )
         ):
             if " 200 " in msg or " 201 " in msg:
                 return
         self.ctx.log(f"{self.client_address[0]} {msg}")
 
+    def _silent_drop(self, record_fail: bool = False) -> None:
+        """Close socket without sending any HTTP banner (anti-scanner / anti-fingerprinting)."""
+        ip = self.client_address[0]
+        if record_fail:
+            banned = self.ctx.security.record_auth_failure(ip)
+            if banned:
+                self.ctx.log(f"SECURITY: Auto-banned peer {ip} after repeated invalid/unauthorized requests.")
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     def _authorized(self) -> bool:
         hdr_tok = self.headers.get("X-Token", "")
-        parsed = urllib.parse.urlparse(self.path)
-        q_tok = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
-        supplied = hdr_tok or q_tok
+        if self.is_public_p2p:
+            # On public Internet P2P ports, require X-Token header ONLY (never query strings!)
+            supplied = hdr_tok
+        else:
+            parsed = urllib.parse.urlparse(self.path)
+            q_tok = urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
+            supplied = hdr_tok or q_tok
         return bool(supplied) and hmac.compare_digest(supplied, self.ctx.token)
+
+    def _check_public_guard(self, allow_pre_approval: bool = False) -> bool:
+        ip = self.client_address[0]
+        if self.is_public_p2p and self.ctx.security.is_banned(ip):
+            self._silent_drop(record_fail=False)
+            return False
+        if not self._authorized():
+            if self.is_public_p2p:
+                self._silent_drop(record_fail=True)
+            else:
+                self.close_connection = True
+                self._send_json(401, {"error": "unauthorized"})
+            return False
+        if self.is_public_p2p and not allow_pre_approval:
+            cid = self.headers.get("X-Client-Id", "").strip()
+            if not self.ctx.security.is_peer_authorized_for_transfer(ip, cid):
+                if self.ctx.security.approval_status == "pending":
+                    self._send_json(403, {"error": "approval_pending"})
+                else:
+                    self._silent_drop(record_fail=True)
+                return False
+        return True
 
     def _decode_rel_path_header(self) -> tuple[str, Path]:
         b64 = self.headers.get("X-Rel-Path-B64", "").strip()
@@ -1206,6 +1423,23 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        # PUBLIC P2P SURFACE: Strictly allow ONLY authenticated /api/state and /api/ping!
+        if self.is_public_p2p:
+            if path == "/api/ping":
+                if not self._check_public_guard(allow_pre_approval=True):
+                    return
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/api/state":
+                if not self._check_public_guard(allow_pre_approval=False):
+                    return
+                self._send_json(200, self.ctx.state.get_full_state_for_resume(), allow_gzip=True)
+                return
+            # Silent drop everything else on public port (no HTML, no scripts, no speedtest!)
+            self._silent_drop(record_fail=True)
+            return
+
+        # LOCALHOST / LAN SURFACE
         if path in ("/", "/index.html"):
             host = self.headers.get("Host", f"{self.ctx.local_ips[0]}:{self.ctx.port}")
             self._send_text(200, render_dashboard_html(self.ctx, host), "text/html; charset=utf-8")
@@ -1213,6 +1447,13 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
 
         if path == "/speedtest/ping":
             self._send_text(200, "ok", "text/plain")
+            return
+
+        if path == "/api/ping":
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            self._send_json(200, {"ok": True})
             return
 
         if path == "/speedtest/download":
@@ -1282,9 +1523,11 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "version": __version__,
+                    "internet_mode": self.ctx.internet_mode,
                     "free_gb": round(free_gb, 2),
                     "storage": self.ctx.state.get_summary_status(),
                     "telemetry": self.ctx.telemetry.snapshot(),
+                    "security": self.ctx.security.snapshot(),
                 },
             )
             return
@@ -1322,12 +1565,73 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        if not self._authorized():
-            self.close_connection = True
-            self._send_json(401, {"error": "unauthorized"})
+        if path == "/api/handshake":
+            if not self._check_public_guard(allow_pre_approval=True):
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self._read_exact(length).decode("utf-8"))
+                files = int(payload.get("files", 0))
+                total_bytes = int(payload.get("total_bytes", 0))
+                client_id = str(payload.get("client_id", self.headers.get("X-Client-Id", "")))[:64]
+                allowed, status = self.ctx.security.register_handshake(
+                    self.client_address[0], client_id, files, total_bytes
+                )
+                if not allowed:
+                    if self.is_public_p2p:
+                        self._silent_drop(record_fail=True)
+                    else:
+                        self._send_json(403, {"status": status})
+                    return
+                if status == "rejected":
+                    self._send_json(403, {"status": "rejected"})
+                    return
+                self._send_json(200, {"status": status, "chunk_size": DEFAULT_CHUNK_SIZE})
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+            return
+
+        if path == "/api/approve":
+            # Approval can ONLY be triggered from localhost dashboard, NEVER from public P2P port!
+            if self.is_public_p2p or self.client_address[0] not in ("127.0.0.1", "::1"):
+                self._silent_drop(record_fail=True)
+                return
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self._read_exact(length).decode("utf-8"))
+                accept = bool(payload.get("accept", False))
+                snap = self.ctx.security.set_decision(accept)
+                self.ctx.log(f"Receiver {'APPROVED' if accept else 'REJECTED'} incoming transfer.")
+                self._send_json(200, snap)
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+            return
+
+        if path == "/api/complete":
+            if not self._check_public_guard(allow_pre_approval=False):
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self._read_exact(length)
+            except Exception:
+                pass
+            self.ctx.security.mark_complete()
+            self.ctx.log("Sender signaled transfer completion.")
+            self._send_json(200, {"ok": True})
             return
 
         if path == "/speedtest/upload":
+            if self.is_public_p2p:
+                self._silent_drop(record_fail=True)
+                return
+            if not self._authorized():
+                self.close_connection = True
+                self._send_json(401, {"error": "unauthorized"})
+                return
             length = int(self.headers.get("Content-Length", "0"))
             rem = length
             while rem > 0:
@@ -1340,6 +1644,8 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/mkdirs":
+            if not self._check_public_guard(allow_pre_approval=False):
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self._maybe_decompress(self._read_exact(length))
@@ -1355,18 +1661,30 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/upload-batch":
+            if not self._check_public_guard(allow_pre_approval=False):
+                return
             self._handle_upload_batch()
             return
 
         if path == "/api/verify-file":
+            if not self._check_public_guard(allow_pre_approval=False):
+                return
             self._handle_verify_file()
             return
 
         if path == "/api/verify-batch":
+            if not self._check_public_guard(allow_pre_approval=False):
+                return
             self._handle_verify_batch()
             return
 
         if path == "/api/cleanup-staging":
+            if self.is_public_p2p:
+                self._silent_drop(record_fail=True)
+                return
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
             ok, remaining = self.ctx.state.can_cleanup_staging()
             if not ok:
                 self._send_json(409, {"error": f"Cannot clean staging: {remaining} large file(s) still in progress."})
@@ -1377,37 +1695,46 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
                     if p.name.endswith(".part") or p.name.endswith(".tmp"):
                         p.unlink(missing_ok=True)
                         removed += 1
-                self._send_json(
-                    200,
-                    {"message": f"Cleaned {removed} temporary staging file(s). Transfer history preserved in state.db."},
-                )
+                self._send_json(200, {"message": f"Cleaned {removed} temporary staging file(s)."})
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
             return
 
+        if self.is_public_p2p:
+            self._silent_drop(record_fail=True)
+            return
         self._send_json(404, {"error": "not_found"})
 
     def do_PUT(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        if not self._authorized():
-            self.close_connection = True
-            self._send_json(401, {"error": "unauthorized"})
-            return
-
         if path == "/api/upload-file":
+            if not self._check_public_guard(allow_pre_approval=False):
+                return
             self._handle_upload_file()
             return
 
         if path == "/api/upload-chunk":
+            if not self._check_public_guard(allow_pre_approval=False):
+                return
             self._handle_upload_chunk()
             return
 
         if path.startswith("/upload/"):
+            if self.is_public_p2p:
+                self._silent_drop(record_fail=True)
+                return
+            if not self._authorized():
+                self.close_connection = True
+                self._send_json(401, {"error": "unauthorized"})
+                return
             self._handle_direct_put(path[len("/upload/"):])
             return
 
+        if self.is_public_p2p:
+            self._silent_drop(record_fail=True)
+            return
         self._send_json(404, {"error": "not_found"})
 
     def _handle_upload_batch(self):
@@ -1748,113 +2075,177 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
 
 
 class WarpLaneServer:
-    """Lifecycle wrapper around TurboHTTPServer + WarpLaneContext."""
+    """Lifecycle wrapper supporting both LAN/VPN mode and Split-Surface TLS 1.3 Internet P2P mode."""
 
     def __init__(self, ctx: WarpLaneContext, inhibit_sleep: bool = True) -> None:
         self.ctx = ctx
         self.inhibit_sleep = inhibit_sleep
-        self._httpd: TurboHTTPServer | None = None
-        self._thread: threading.Thread | None = None
+        self._dash_httpd: TurboHTTPServer | None = None
+        self._p2p_httpd: TurboHTTPServer | None = None
+        self._threads: list[threading.Thread] = []
+
+    def _setup_internet_p2p(self) -> ssl.SSLContext:
+        ext_ips = list(self.ctx.local_ips)
+        if self.ctx.external_host_override:
+            ext_ips.append(self.ctx.external_host_override)
+
+        if self.ctx.use_upnp:
+            self.ctx.log(f"Attempting automatic UPnP IGD / NAT-PMP port mapping on TCP {self.ctx.p2p_port}...")
+            self.ctx.nat_session = NatMappingSession(self.ctx.p2p_port, self.ctx.p2p_port)
+            self.ctx.nat_result = self.ctx.nat_session.open()
+            if self.ctx.nat_result.external_ip:
+                ext_ips.append(self.ctx.nat_result.external_ip)
+            if self.ctx.nat_result.ipv6_address:
+                ext_ips.append(self.ctx.nat_result.ipv6_address)
+            self.ctx.log(self.ctx.nat_result.details)
+            if self.ctx.nat_result.warning:
+                self.ctx.log("WARN: " + self.ctx.nat_result.warning)
+
+        self.ctx.ephemeral_cert = generate_ephemeral_cert(extra_ips=ext_ips)
+        ssl_ctx = create_server_ssl_context(self.ctx.ephemeral_cert)
+
+        adv_host = (
+            self.ctx.external_host_override
+            or (self.ctx.nat_result.external_ip if self.ctx.nat_result and self.ctx.nat_result.external_ip else "")
+            or self.ctx.local_ips[0]
+        )
+        adv_port = (
+            self.ctx.nat_result.external_port
+            if (self.ctx.nat_result and self.ctx.nat_result.external_port)
+            else self.ctx.p2p_port
+        )
+        self.ctx.invite_code = encode_invite(
+            host=adv_host,
+            port=adv_port,
+            token=self.ctx.token,
+            cert_fp=self.ctx.ephemeral_cert.fingerprint_sha256,
+            tls=True,
+        )
+        if self.ctx.nat_result and self.ctx.nat_result.ipv6_available and self.ctx.nat_result.ipv6_address != adv_host:
+            self.ctx.ipv6_invite_code = encode_invite(
+                host=self.ctx.nat_result.ipv6_address,
+                port=self.ctx.p2p_port,
+                token=self.ctx.token,
+                cert_fp=self.ctx.ephemeral_cert.fingerprint_sha256,
+                tls=True,
+            )
+        return ssl_ctx
 
     def start(self) -> None:
-        if self._httpd is not None:
+        if self._dash_httpd is not None or self._p2p_httpd is not None:
             return
-        self._httpd = TurboHTTPServer((self.ctx.host, self.ctx.port), WarpLaneHandler, self.ctx)
+
+        if self.ctx.internet_mode:
+            ssl_ctx = self._setup_internet_p2p()
+            # 1. Public hardened TLS 1.3 binary-only listener
+            self._p2p_httpd = TurboHTTPServer(
+                (self.ctx.host, self.ctx.p2p_port),
+                WarpLaneHandler,
+                self.ctx,
+                public_p2p=True,
+                ssl_context=ssl_ctx,
+            )
+            # 2. Localhost-only Web Dashboard (never exposed to public Internet)
+            self._dash_httpd = TurboHTTPServer(
+                ("127.0.0.1", self.ctx.port),
+                WarpLaneHandler,
+                self.ctx,
+                public_p2p=False,
+                ssl_context=None,
+            )
+            for srv in (self._p2p_httpd, self._dash_httpd):
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                self._threads.append(t)
+        else:
+            self._dash_httpd = TurboHTTPServer(
+                (self.ctx.host, self.ctx.port),
+                WarpLaneHandler,
+                self.ctx,
+                public_p2p=False,
+                ssl_context=None,
+            )
+            t = threading.Thread(target=self._dash_httpd.serve_forever, daemon=True)
+            t.start()
+            self._threads.append(t)
+
         if self.inhibit_sleep:
             prevent_windows_sleep(True)
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-        self._thread.start()
 
     def stop(self) -> None:
-        if self._httpd is not None:
-            try:
-                self._httpd.shutdown()
-                self._httpd.server_close()
-            finally:
-                self._httpd = None
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
+        for srv in (self._p2p_httpd, self._dash_httpd):
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+        self._p2p_httpd = None
+        self._dash_httpd = None
+        for t in self._threads:
+            t.join(timeout=3.0)
+        self._threads.clear()
         self.ctx.close()
         if self.inhibit_sleep:
             prevent_windows_sleep(False)
 
     def serve_forever(self) -> None:
-        self._httpd = TurboHTTPServer((self.ctx.host, self.ctx.port), WarpLaneHandler, self.ctx)
-        if self.inhibit_sleep:
-            prevent_windows_sleep(True)
+        self.start()
         try:
-            self._httpd.serve_forever()
+            while True:
+                time.sleep(0.5)
         except KeyboardInterrupt:
-            print("\nShutting down WarpLane cleanly...", flush=True)
+            print("\nShutting down WarpLane cleanly (closing sockets & removing UPnP port mappings)...", flush=True)
         finally:
-            self._httpd.server_close()
-            self._httpd = None
-            self.ctx.close()
-            if self.inhibit_sleep:
-                prevent_windows_sleep(False)
+            self.stop()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="warplane-server",
-        description="WarpLane Receiver Server — Ultra-fast, resumable, SHA-256 verified LAN/VPN file transfer engine.",
+        description="WarpLane Receiver Server — Ultra-fast LAN/VPN & Hardened Internet P2P file transfer engine.",
     )
-    ap.add_argument(
-        "-d", "--dest",
-        default=os.environ.get("WARPLANE_DEST", str(Path.cwd() / "WarpLane_Received")),
-        help="Destination folder for received files (default: ./WarpLane_Received)",
-    )
-    ap.add_argument(
-        "--host",
-        default=os.environ.get("WARPLANE_HOST", "0.0.0.0"),
-        help="Bind interface address (default: 0.0.0.0)",
-    )
-    ap.add_argument(
-        "-p", "--port",
-        type=int,
-        default=int(os.environ.get("WARPLANE_PORT", str(DEFAULT_PORT))),
-        help=f"TCP port to listen on (default: {DEFAULT_PORT})",
-    )
-    ap.add_argument(
-        "-t", "--token",
-        default=os.environ.get("WARPLANE_TOKEN"),
-        help="Access token (default: auto-generated and saved in config file)",
-    )
-    ap.add_argument(
-        "--config",
-        default=os.environ.get("WARPLANE_CONFIG"),
-        help="Path to JSON config file for storing token (default: ./warplane_config.json)",
-    )
-    ap.add_argument(
-        "--min-free-gb",
-        type=float,
-        default=5.0,
-        help="Stop accepting uploads when destination free space drops below this GiB threshold (default: 5.0)",
-    )
-    ap.add_argument(
-        "--open-browser",
-        action="store_true",
-        help="Automatically open the live web dashboard in your default browser",
-    )
-    ap.add_argument(
-        "--no-sleep-inhibit",
-        action="store_true",
-        help="Do not prevent Windows from sleeping while the server is running",
-    )
-    ap.add_argument(
-        "--version",
-        action="version",
-        version=f"WarpLane {__version__}",
-    )
+    ap.add_argument("-d", "--dest", default=os.environ.get("WARPLANE_DEST", str(Path.cwd() / "WarpLane_Received")), help="Destination folder")
+    ap.add_argument("--host", default=os.environ.get("WARPLANE_HOST", "0.0.0.0"), help="Bind interface address (default: 0.0.0.0)")
+    ap.add_argument("-p", "--port", type=int, default=int(os.environ.get("WARPLANE_PORT", str(DEFAULT_PORT))), help=f"Dashboard / LAN port (default: {DEFAULT_PORT})")
+    ap.add_argument("-t", "--token", default=os.environ.get("WARPLANE_TOKEN"), help="Custom access token (default: auto-generated)")
+    ap.add_argument("--config", default=os.environ.get("WARPLANE_CONFIG"), help="Path to JSON config file")
+    ap.add_argument("--min-free-gb", type=float, default=5.0, help="Disk headroom floor in GiB (default: 5.0)")
+    ap.add_argument("--open-browser", action="store_true", help="Auto-open live web dashboard in browser")
+    ap.add_argument("--no-sleep-inhibit", action="store_true", help="Do not inhibit Windows sleep")
+
+    # Internet P2P Mode flags
+    ap.add_argument("--internet", action="store_true", help="Enable Hardened Internet P2P Mode (Ephemeral TLS 1.3 + UPnP/NAT-PMP + Invite Code)")
+    ap.add_argument("--p2p-port", type=int, default=0, help="Explicit public P2P TCP port (default: random high port 42000-59999)")
+    ap.add_argument("--no-upnp", action="store_true", help="Skip automatic UPnP/NAT-PMP mapping (use manual port forward or IPv6)")
+    ap.add_argument("--external-host", default="", help="Override external IP/hostname encoded into the warp:// Invite Code")
+    ap.add_argument("--auto-accept", action="store_true", help="Automatically approve incoming Internet P2P transfer without interactive prompt")
+    ap.add_argument("--version", action="version", version=f"WarpLane {__version__}")
     return ap
 
 
 def cli_main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
-
     cfg = Path(args.config).resolve() if args.config else (Path.cwd() / "warplane_config.json")
+
+    def on_cli_pending(req: dict) -> None:
+        def _prompt():
+            print("\n" + "!" * 72, flush=True)
+            print(
+                f"  INCOMING INTERNET TRANSFER from {req['peer_ip']}: {req['files']:,} files ({req['total_h']})",
+                flush=True,
+            )
+            print("  Approve in browser dashboard OR type 'y' and press Enter here (or 'n' to reject): ", end="", flush=True)
+            try:
+                ans = input().strip().lower()
+                if ctx.security.approval_status == "pending":
+                    ctx.security.set_decision(ans in ("y", "yes"))
+                    print(f"  Decision recorded: {'APPROVED' if ans in ('y', 'yes') else 'REJECTED'}", flush=True)
+            except EOFError:
+                pass
+        threading.Thread(target=_prompt, daemon=True).start()
+
     ctx = WarpLaneContext(
         upload_root=Path(args.dest),
         host=args.host,
@@ -1862,27 +2253,52 @@ def cli_main(argv: list[str] | None = None) -> int:
         token=args.token,
         config_file=cfg,
         min_free_gb=args.min_free_gb,
+        internet_mode=args.internet,
+        p2p_port=args.p2p_port or None,
+        require_approval=(args.internet and not args.auto_accept),
+        on_pending_callback=on_cli_pending if (args.internet and not args.auto_accept) else None,
+        use_upnp=not args.no_upnp,
+        external_host_override=args.external_host,
     )
-
-    print("=" * 72, flush=True)
-    print(f"  WarpLane Server v{__version__}  |  Multi-Tier Resumable Transfer Engine", flush=True)
-    print("=" * 72, flush=True)
-    print(f"  Destination:  {ctx.upload_root}", flush=True)
-    print(f"  Staging DB:   {ctx.db_path}", flush=True)
-    print(f"  Access Token: {ctx.token}", flush=True)
-    print(f"  Listening on: http://{ctx.host}:{ctx.port}", flush=True)
-    for ip in ctx.local_ips:
-        print(f"  Dashboard:    http://{ip}:{ctx.port}/", flush=True)
-    print("=" * 72, flush=True)
-    print("  Open the Dashboard URL above to copy the 1-line sender command.", flush=True)
-    print("  Press Ctrl+C to stop.", flush=True)
-
-    if args.open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(f"http://127.0.0.1:{ctx.port}/")).start()
 
     inhibit = (not args.no_sleep_inhibit) and (os.environ.get("WARPLANE_NO_SLEEP_INHIBIT") != "1")
     srv = WarpLaneServer(ctx, inhibit_sleep=inhibit)
-    srv.serve_forever()
+    srv.start()
+
+    print("=" * 72, flush=True)
+    mode_lbl = "HARDENED INTERNET P2P (TLS 1.3)" if ctx.internet_mode else "LAN / VPN MODE"
+    print(f"  WarpLane Server v{__version__}  |  {mode_lbl}", flush=True)
+    print("=" * 72, flush=True)
+    print(f"  Destination:  {ctx.upload_root}", flush=True)
+    if ctx.internet_mode:
+        print(f"  Public P2P:   TLS 1.3 on port {ctx.p2p_port} (binary API only, silent drop enabled)", flush=True)
+        print(f"  Cert Pin:     {ctx.ephemeral_cert.fingerprint_sha256[:32]}..." if ctx.ephemeral_cert else "", flush=True)
+        print(f"  Local Dash:   http://127.0.0.1:{ctx.port}/ (loopback only)", flush=True)
+        print("-" * 72, flush=True)
+        print("  ONE-TIME WARP INVITE CODE (share privately with sender):", flush=True)
+        print(f"  {ctx.invite_code}", flush=True)
+        if ctx.ipv6_invite_code:
+            print("  DIRECT IPv6 INVITE CODE:", flush=True)
+            print(f"  {ctx.ipv6_invite_code}", flush=True)
+        print("-" * 72, flush=True)
+        print(f'  Sender CLI:   WarpLane-Sender.exe --source "D:\\Folder" --invite "{ctx.invite_code}"', flush=True)
+    else:
+        print(f"  Access Token: {ctx.token}", flush=True)
+        for ip in ctx.local_ips:
+            print(f"  Dashboard:    http://{ip}:{ctx.port}/", flush=True)
+    print("=" * 72, flush=True)
+    print("  Press Ctrl+C to stop (UPnP mapping & ephemeral TLS keys auto-cleaned).", flush=True)
+
+    if args.open_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{ctx.port}/")).start()
+
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down WarpLane cleanly...", flush=True)
+    finally:
+        srv.stop()
     return 0
 
 

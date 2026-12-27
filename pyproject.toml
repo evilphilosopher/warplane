@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "warplane"
-version = "1.0.0"
-description = "Ultra-fast, resumable, SHA-256 verified multi-tier file transfer engine for LAN, Wi-Fi, and Site-to-Site VPNs."
+version = "1.1.0"
+description = "Ultra-fast, resumable, SHA-256 verified multi-tier file transfer engine for LAN, Wi-Fi, VPN, and hardened Internet P2P (TLS 1.3 + UPnP)."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
+dependencies = []
 authors = [
     { name = "evilphilosopher" }
 ]
@@ -40,6 +41,9 @@ classifiers = [
     "Topic :: System :: Networking",
     "Topic :: Utilities",
 ]
+
+[project.optional-dependencies]
+p2p = ["cryptography>=42.0"]
 
 [project.urls]
 Homepage = "https://evilphilosopher.github.io/warplane/"

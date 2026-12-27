@@ -42,7 +42,7 @@ if (-not $SkipServer) {
         python -m venv $venvDir
     }
     & $venvPy -m pip install --quiet --upgrade pip
-    & $venvPy -m pip install --quiet pyinstaller
+    & $venvPy -m pip install --quiet pyinstaller cryptography
     & $venvPy -m pip install --quiet --no-deps -e $RepoRoot
 
     $entry = Join-Path $RepoRoot "src\warplane\__main__.py"
@@ -64,6 +64,10 @@ if (-not $SkipServer) {
         --hidden-import "warplane.server" `
         --hidden-import "warplane.gui" `
         --hidden-import "warplane.send" `
+        --hidden-import "warplane.nat" `
+        --hidden-import "warplane.tls_util" `
+        --hidden-import "warplane.invite" `
+        --collect-submodules "cryptography" `
         $entry
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 

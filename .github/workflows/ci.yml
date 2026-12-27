@@ -21,6 +21,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install optional TLS dependency for P2P tests
+        run: python -m pip install --quiet cryptography
+
       - name: Compile WarpLane-Sender.exe (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
