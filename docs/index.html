@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WarpLane v1.1 — Ultra-Fast LAN, VPN &amp; Hardened Internet P2P File Transfer</title>
+<title>WarpLane v1.2 — Ultra-Fast LAN, VPN &amp; Hardened Internet P2P File Transfer</title>
 <meta name="description" content="Transfer 200+ GB folders over LAN, Wi-Fi, VPN, or directly over the Internet at full line rate with TLS 1.3 cert pinning, auto UPnP/NAT-PMP, 3-tier chunking, and exact chunk resume.">
 <style>
   :root {
@@ -138,13 +138,13 @@
       <a href="#compare">Comparison</a>
       <a href="https://github.com/evilphilosopher/warplane">GitHub</a>
     </div>
-    <a class="btn btn-primary" style="padding:8px 14px; font-size:0.84rem;" href="https://github.com/evilphilosopher/warplane/releases/latest">Download v1.1.0</a>
+    <a class="btn btn-primary" style="padding:8px 14px; font-size:0.84rem;" href="https://github.com/evilphilosopher/warplane/releases/latest">Download v1.2.0</a>
   </div>
 </nav>
 
 <header class="hero">
   <div class="container">
-    <div class="pill-badge">v1.1.0 &bull; Direct Internet P2P (TLS 1.3 + Auto UPnP) &bull; Open Source MIT</div>
+    <div class="pill-badge">v1.2.0 &bull; Native Dark GUIs (Server + Sender) &bull; Direct TLS 1.3 Internet P2P &bull; MIT</div>
     <h1>Direct Peer-to-Peer Transfers at 100% Line Speed — LAN or Internet</h1>
     <p>
       WarpLane transfers 200+ GB folders with thousands of mixed-size files directly between two PCs with
@@ -158,9 +158,9 @@
 
     <div class="stat-strip">
       <div class="stat-card"><div class="num">TLS 1.3</div><div class="lbl">Ephemeral Cert Pinning in <code>warp://</code> Invite</div></div>
-      <div class="stat-card"><div class="num">Auto UPnP</div><div class="lbl">UPnP IGD + NAT-PMP + IPv6 Direct</div></div>
+      <div class="stat-card"><div class="num">2x GUIs</div><div class="lbl">Native Dark Desktop Apps + Web Dashboard</div></div>
       <div class="stat-card"><div class="num">16 MiB</div><div class="lbl">Parallel Striped Chunks &amp; Exact Resume</div></div>
-      <div class="stat-card"><div class="num">SHA-256</div><div class="lbl">In-Flight Verification on Every Byte</div></div>
+      <div class="stat-card"><div class="num">Live Cap</div><div class="lbl">Pause/Resume &amp; Real-Time Speed Limiter</div></div>
     </div>
   </div>
 </header>
@@ -191,6 +191,16 @@
         <span class="tag tag-green">Human-in-the-Loop</span>
         <h3>Receiver Accept/Reject Gate &amp; Peer Lock</h3>
         <p>Before a single byte is written, the receiver sees the exact file count and size and clicks Accept or Reject. Once approved, the session locks to that single peer.</p>
+      </div>
+      <div class="card">
+        <span class="tag tag-green">New in v1.2.0</span>
+        <h3>Native Dark-Mode Desktop GUIs on Both Ends</h3>
+        <p>Double-click <code>WarpLane-Server.exe</code> for a live dual-line sparkline monitor, inline Accept/Reject banner, Share Msg button, Firewall Helper, and Auto-Close. Double-click <code>WarpLane-Sender.exe</code> (~55 KB) for Drag-and-Drop folders, live GDI+ speed graph, Pause/Resume, and live Bandwidth Limiting (50–500 Mbps or Unlimited).</p>
+      </div>
+      <div class="card">
+        <span class="tag tag-purple">Upgraded Dashboard</span>
+        <h3>Dual-Line Telemetry, Searchable Files &amp; Live Feed</h3>
+        <p>Watch Effective vs. Wire Mbps side-by-side, see compression ratio %, filter thousands of received files live, and get smart Speedtest stream recommendations — all with zero external dependencies.</p>
       </div>
     </div>
   </div>
@@ -300,7 +310,7 @@ warplane send "/path/to/folder" --invite "warp://1:PASTE_INVITE_CODE_HERE"</div>
 
 <footer>
   <div class="container foot-inner">
-    <div><strong>WarpLane v1.1.0</strong> &bull; Open Source under MIT License</div>
+    <div><strong>WarpLane v1.2.0</strong> &bull; Open Source under MIT License</div>
     <div style="display:flex; gap:18px;">
       <a href="https://github.com/evilphilosopher/warplane">Repository</a>
       <a href="https://github.com/evilphilosopher/warplane/releases">Releases</a>

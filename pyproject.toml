@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "warplane"
-version = "1.1.0"
+version = "1.2.0"
 description = "Ultra-fast, resumable, SHA-256 verified multi-tier file transfer engine for LAN, Wi-Fi, VPN, and hardened Internet P2P (TLS 1.3 + UPnP)."
 readme = "README.md"
 license = "MIT"

@@ -581,6 +581,7 @@ class TransferTelemetry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._buckets: dict[int, list[int]] = {}
+        self.started_at = time.time()
         self.total_raw_bytes = 0
         self.total_wire_bytes = 0
         self.session_files_completed = 0
@@ -589,6 +590,7 @@ class TransferTelemetry:
         self.session_errors = 0
         self.peak_mbps = 0.0
         self._active: dict[int, dict] = {}
+        self._recent: collections.deque = collections.deque(maxlen=25)
         self._next_id = 1
 
     def begin_stream(self, label: str, tier: str) -> int:
@@ -601,6 +603,16 @@ class TransferTelemetry:
     def end_stream(self, sid: int) -> None:
         with self._lock:
             self._active.pop(sid, None)
+
+    def record_recent(self, rel_path: str, size: int, tier: str) -> None:
+        with self._lock:
+            self._recent.appendleft({
+                "path": rel_path,
+                "size": size,
+                "size_h": format_bytes(size),
+                "tier": tier,
+                "at": time.strftime("%H:%M:%S"),
+            })
 
     def record_bytes(self, raw_bytes: int, wire_bytes: int) -> None:
         sec = int(time.time())
@@ -648,11 +660,14 @@ class TransferTelemetry:
                 self.peak_mbps = raw_mbps
 
             history = []
+            history_wire = []
             for s in range(now - 59, now + 1):
                 b = self._buckets.get(s)
                 history.append(round((b[0] * 8.0) / 1e6, 1) if b else 0.0)
+                history_wire.append(round((b[1] * 8.0) / 1e6, 1) if b else 0.0)
 
             saved_bytes = max(0, self.total_raw_bytes - self.total_wire_bytes)
+            saved_pct = round((saved_bytes / self.total_raw_bytes) * 100.0, 1) if self.total_raw_bytes > 0 else 0.0
             active_list = list(self._active.values())[:16]
 
             return {
@@ -663,13 +678,17 @@ class TransferTelemetry:
                 "session_raw_bytes": self.total_raw_bytes,
                 "session_wire_bytes": self.total_wire_bytes,
                 "compression_saved_bytes": saved_bytes,
+                "compression_saved_pct": saved_pct,
                 "session_files": self.session_files_completed,
                 "session_chunks": self.session_chunks_received,
                 "session_batches": self.session_batches_received,
                 "session_errors": self.session_errors,
                 "active_streams": len(self._active),
                 "active": active_list,
+                "recent": list(self._recent),
                 "history_mbps": history,
+                "history_wire_mbps": history_wire,
+                "uptime_sec": int(time.time() - self.started_at),
             }
 
 
@@ -689,8 +708,10 @@ class WarpLaneContext:
         p2p_port: int | None = None,
         require_approval: bool | None = None,
         on_pending_callback=None,
+        on_complete_callback=None,
         use_upnp: bool = True,
         external_host_override: str | None = None,
+        auto_close: bool = False,
     ) -> None:
         self.upload_root = upload_root.resolve()
         self.host = host
@@ -699,6 +720,8 @@ class WarpLaneContext:
         self.p2p_port = p2p_port or (pick_ephemeral_port() if internet_mode else port)
         self.use_upnp = use_upnp
         self.external_host_override = (external_host_override or "").strip()
+        self.auto_close = auto_close
+        self.on_complete_callback = on_complete_callback
 
         self.staging_dir = self.upload_root / STAGING_DIR_NAME
         self.db_path = self.staging_dir / "state.db"
@@ -806,6 +829,8 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
             candidate_hosts.append(hp)
     default_host = candidate_hosts[0]
     has_sender_exe = ctx.find_sender_exe() is not None
+    mode_badge = "INTERNET P2P &bull; TLS 1.3" if ctx.internet_mode else "LAN / VPN MODE"
+    mode_cls = "badge-p2p" if ctx.internet_mode else "badge"
 
     internet_card_html = ""
     if ctx.internet_mode:
@@ -816,35 +841,42 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
             else ""
         )
         fp_short = (ctx.ephemeral_cert.fingerprint_sha256[:20] + "...") if ctx.ephemeral_cert else "--"
+        share_msg = (
+            "WarpLane Direct P2P Transfer Ready!\n"
+            "1. Download WarpLane-Sender.exe: https://github.com/evilphilosopher/warplane/releases/latest\n"
+            f"2. Double-click it, pick your folder, and paste this one-time Invite Code:\n{ctx.invite_code}"
+        )
         ipv6_block = ""
         if ctx.ipv6_invite_code:
             ipv6_block = (
-                '<div class="status" style="margin-top:8px;"><b>Direct IPv6 Invite Code:</b></div>'
+                '<div class="status" style="margin-top:10px;"><b>Direct IPv6 Invite Code:</b></div>'
                 f'<pre id="invite-v6">{html.escape(ctx.ipv6_invite_code)}</pre>'
                 '<button class="btn2" onclick="copyEl(\'invite-v6\', this)">Copy IPv6 Invite</button>'
             )
         internet_card_html = f"""
-  <div class="card" style="border-color:#059669;">
-    <h2>Internet P2P Mode Active <span class="badge">TLS 1.3 Pinned &bull; Port {ctx.p2p_port}</span></h2>
+  <div class="card card-p2p">
+    <h2><span>Internet P2P Mode Active <span class="badge-p2p">TLS 1.3 Pinned &bull; Port {ctx.p2p_port}</span></span><span class="status" style="margin:0;">Cert Pin: <code>{html.escape(fp_short)}</code></span></h2>
     <div class="sub">
-      {nat_details} &bull; Cert Pin: <code>{html.escape(fp_short)}</code><br>
-      <b>Security Split Surface:</b> This dashboard is bound strictly to <code>127.0.0.1</code>.
-      The public port accepts <b>only</b> authenticated TLS 1.3 binary transfers (silent drop + auto-ban + single-peer lock).
+      {nat_details}<br>
+      <b>Zero-Trust Split Surface:</b> Dashboard is locked strictly to <code>127.0.0.1</code>.
+      Public port accepts <b>only</b> authenticated TLS 1.3 binary transfers (silent drop + auto-ban + single-peer lock).
     </div>
     {nat_warn}
-    <div id="approval-box" style="display:none; margin-top:12px; padding:14px; border-radius:10px; background:#1e293b; border:1px solid #f59e0b;">
-      <div style="font-weight:700; color:#fbbf24; margin-bottom:6px;">Incoming Internet Transfer Request</div>
-      <div id="approval-text" style="margin-bottom:10px; font-size:0.9rem;"></div>
+    <div id="approval-box" class="approval-box" style="display:none;">
+      <div class="approval-title">Incoming Internet Transfer Request</div>
+      <div id="approval-text" style="margin-bottom:10px; font-size:0.92rem;"></div>
       <div class="row">
         <button class="btn-ok" onclick="decideTransfer(true)">Accept Transfer</button>
-        <button style="background:#dc2626;" onclick="decideTransfer(false)">Reject &amp; Block Peer</button>
+        <button class="btn-danger" onclick="decideTransfer(false)">Reject &amp; Block Peer</button>
       </div>
     </div>
-    <div class="status" style="margin-top:10px;"><b>One-Time Warp Invite Code</b> (send this privately via WhatsApp/Discord/Signal):</div>
+    <div class="status" style="margin-top:12px;"><b>One-Time Warp Invite Code</b> (share privately via WhatsApp / Discord / Signal):</div>
     <pre id="invite-main">{html.escape(ctx.invite_code)}</pre>
+    <textarea id="share-msg" style="display:none;">{html.escape(share_msg)}</textarea>
     <div class="row">
-      <button class="btn-ok" onclick="copyEl('invite-main', this)">Copy Warp Invite Code</button>
-      <button class="btn2" onclick="copyEl('invite-cli', this)">Copy Sender CLI Command</button>
+      <button class="btn-ok" onclick="copyEl('invite-main', this)">Copy Invite Code</button>
+      <button class="btn-purple" onclick="copyVal('share-msg', this)">Copy Share Message for Friend</button>
+      <button class="btn2" onclick="copyEl('invite-cli', this)">Copy CLI Command</button>
     </div>
     <pre id="invite-cli">WarpLane-Sender.exe --source "D:\\FolderToSend" --invite "{html.escape(ctx.invite_code)}"</pre>
     {ipv6_block}
@@ -859,87 +891,111 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
 <title>WarpLane v{html.escape(__version__)} — Transfer Dashboard</title>
 <style>
   :root {{
-    --bg: #080d16; --card: #101826; --card2: #0b111c; --border: #1f2d44;
-    --text: #e6edf3; --muted: #8b9bb4; --accent: #3b82f6; --accent2: #10b981;
-    --warn: #f59e0b; --danger: #ef4444;
+    --bg: #060a12; --card: #0e1624; --card2: #0a101b; --border: #1c2a42;
+    --text: #e6edf7; --muted: #8b9bb4; --accent: #3b82f6; --accent2: #10b981;
+    --purple: #8b5cf6; --warn: #f59e0b; --danger: #ef4444;
   }}
   * {{ box-sizing: border-box; }}
-  body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 20px 16px 56px; }}
-  .wrap {{ max-width: 1060px; margin: 0 auto; }}
-  .header {{ display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }}
-  h1 {{ margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }}
-  .badge {{ display: inline-block; padding: 3px 9px; border-radius: 99px; font-size: 0.74rem; font-weight: 600; background: #10b98122; color: var(--accent2); border: 1px solid #10b98155; vertical-align: middle; margin-left: 6px; }}
-  .sub {{ color: var(--muted); font-size: 0.88rem; margin-top: 4px; }}
-  .warn-box {{ margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #78350f44; border: 1px solid #f59e0b88; color: #fde68a; font-size: 0.85rem; }}
-  .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }}
-  .card h2 {{ margin: 0 0 12px; font-size: 1.06rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }}
-  .grid4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 10px 0; }}
-  .grid3 {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 10px 0; }}
-  .metric {{ background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; text-align: center; }}
-  .metric .label {{ color: var(--muted); font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.05em; }}
-  .metric .val {{ font-size: 1.38rem; font-weight: 700; margin-top: 4px; color: var(--accent2); }}
-  .metric .subv {{ font-size: 0.76rem; color: var(--muted); margin-top: 2px; }}
-  button {{ background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-size: 0.86rem; font-weight: 600; cursor: pointer; }}
-  button:hover {{ filter: brightness(1.1); }}
-  button:disabled {{ opacity: 0.5; cursor: wait; }}
-  .btn2 {{ background: #1a2538; border: 1px solid var(--border); }}
+  body {{
+    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: radial-gradient(circle at 12% 0%, #11203a 0%, var(--bg) 42%), var(--bg);
+    color: var(--text); padding: 20px 16px 56px;
+  }}
+  .wrap {{ max-width: 1100px; margin: 0 auto; }}
+  .header {{ display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }}
+  h1 {{ margin: 0; font-size: 1.65rem; letter-spacing: -0.025em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .live-dot {{ width: 10px; height: 10px; border-radius: 50%; background: var(--accent2); box-shadow: 0 0 12px var(--accent2); animation: pulse 2s infinite; }}
+  @keyframes pulse {{ 0%, 100% {{ opacity: 1; transform: scale(1); }} 50% {{ opacity: 0.45; transform: scale(0.85); }} }}
+  .badge {{ display: inline-block; padding: 3px 10px; border-radius: 99px; font-size: 0.72rem; font-weight: 700; background: #3b82f622; color: #60a5fa; border: 1px solid #3b82f655; letter-spacing: 0.03em; }}
+  .badge-p2p {{ display: inline-block; padding: 3px 10px; border-radius: 99px; font-size: 0.72rem; font-weight: 700; background: #10b98122; color: #34d399; border: 1px solid #10b98155; letter-spacing: 0.03em; }}
+  .sub {{ color: var(--muted); font-size: 0.87rem; margin-top: 5px; line-height: 1.5; }}
+  .warn-box {{ margin-top: 10px; padding: 10px 14px; border-radius: 9px; background: #78350f44; border: 1px solid #f59e0b88; color: #fde68a; font-size: 0.85rem; }}
+  .done-banner {{ display: none; margin-bottom: 16px; padding: 14px 18px; border-radius: 12px; background: linear-gradient(135deg, #064e3b88, #0f172a); border: 1px solid #10b981; font-weight: 600; color: #6ee7b7; }}
+  .approval-box {{ margin-top: 12px; padding: 14px 16px; border-radius: 10px; background: #1c2538; border: 1px solid #f59e0b; box-shadow: 0 0 24px #f59e0b22; }}
+  .approval-title {{ font-weight: 700; color: #fbbf24; margin-bottom: 6px; font-size: 0.96rem; }}
+  .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; box-shadow: 0 6px 24px rgba(0,0,0,0.28); }}
+  .card-p2p {{ border-color: #10b98188; background: linear-gradient(180deg, #0e1e24 0%, var(--card) 100%); }}
+  .card h2 {{ margin: 0 0 12px; font-size: 1.05rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }}
+  .grid4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 11px; margin: 10px 0; }}
+  .grid3 {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 11px; margin: 10px 0; }}
+  .grid2 {{ display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; }}
+  .metric {{ background: var(--card2); border: 1px solid var(--border); border-radius: 11px; padding: 13px 12px; text-align: center; transition: border-color 0.2s; }}
+  .metric:hover {{ border-color: #2f456b; }}
+  .metric .label {{ color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }}
+  .metric .val {{ font-size: 1.42rem; font-weight: 800; margin-top: 5px; color: var(--accent2); letter-spacing: -0.02em; }}
+  .metric .subv {{ font-size: 0.75rem; color: var(--muted); margin-top: 3px; }}
+  button {{ background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-size: 0.85rem; font-weight: 600; cursor: pointer; transition: transform 0.1s, filter 0.15s; }}
+  button:hover {{ filter: brightness(1.1); transform: translateY(-1px); }}
+  button:disabled {{ opacity: 0.5; cursor: wait; transform: none; }}
+  .btn2 {{ background: #182336; border: 1px solid var(--border); }}
   .btn-ok {{ background: #059669; }}
-  .ip-pill {{ background: #152033; border: 1px solid var(--border); color: var(--muted); padding: 5px 10px; border-radius: 99px; font-size: 0.78rem; cursor: pointer; }}
+  .btn-purple {{ background: #7c3aed; }}
+  .btn-danger {{ background: #dc2626; }}
+  .ip-pill {{ background: #141f31; border: 1px solid var(--border); color: var(--muted); padding: 5px 11px; border-radius: 99px; font-size: 0.77rem; cursor: pointer; }}
   .ip-pill.active {{ background: #1d4ed833; border-color: var(--accent); color: #93c5fd; }}
   .tabs {{ display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }}
-  .tab {{ background: #152033; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 8px; font-size: 0.82rem; font-weight: 600; cursor: pointer; }}
+  .tab {{ background: #141f31; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 8px; font-size: 0.82rem; font-weight: 600; cursor: pointer; }}
   .tab.active {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
   .tab-pane {{ display: none; }}
   .tab-pane.active {{ display: block; }}
   .bar {{ width: 100%; height: 9px; background: var(--card2); border-radius: 99px; overflow: hidden; margin-top: 8px; }}
   .bar > div {{ height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width 0.2s; }}
-  pre {{ background: var(--card2); border: 1px solid var(--border); border-radius: 8px; padding: 11px 12px; overflow-x: auto; font-size: 0.8rem; color: #c9d6e8; margin: 6px 0 10px; white-space: pre-wrap; word-break: break-all; }}
-  .status {{ color: var(--muted); font-size: 0.84rem; margin-top: 6px; }}
+  pre {{ background: #060a12; border: 1px solid var(--border); border-radius: 9px; padding: 11px 13px; overflow-x: auto; font-size: 0.8rem; color: #c9d8ef; margin: 6px 0 10px; white-space: pre-wrap; word-break: break-all; }}
+  .status {{ color: var(--muted); font-size: 0.83rem; margin-top: 6px; }}
   .row {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }}
-  select, input[type=text] {{ background: var(--card2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 0.85rem; }}
+  select, input[type=text], input[type=search] {{ background: var(--card2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 11px; font-size: 0.85rem; }}
   table {{ width: 100%; border-collapse: collapse; font-size: 0.82rem; margin-top: 8px; }}
-  th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }}
-  th {{ color: var(--muted); }}
-  canvas {{ width: 100%; height: 84px; background: var(--card2); border: 1px solid var(--border); border-radius: 8px; display: block; margin-top: 10px; }}
-  .pill {{ display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 0.73rem; background: #1e293b; color: #93c5fd; margin: 2px 4px 2px 0; }}
-  .dropzone {{ border: 2px dashed var(--border); border-radius: 10px; padding: 22px; text-align: center; background: var(--card2); }}
-  .dropzone.drag {{ border-color: var(--accent2); background: #10b98112; }}
-  @media (max-width: 720px) {{ .grid4, .grid3 {{ grid-template-columns: repeat(2, 1fr); }} }}
+  th, td {{ text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--muted); font-weight: 600; }}
+  canvas {{ width: 100%; height: 118px; background: #070c15; border: 1px solid var(--border); border-radius: 10px; display: block; margin-top: 10px; }}
+  .legend {{ display: flex; gap: 16px; font-size: 0.75rem; color: var(--muted); margin-top: 6px; }}
+  .lg-dot {{ display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }}
+  .pill {{ display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 600; background: #1a2740; color: #93c5fd; margin: 2px 4px 2px 0; }}
+  .tier-badge {{ display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 0.69rem; font-weight: 700; background: #10b98122; color: #34d399; }}
+  .dropzone {{ border: 2px dashed var(--border); border-radius: 12px; padding: 22px; text-align: center; background: var(--card2); transition: border-color 0.2s, background 0.2s; }}
+  .dropzone.drag {{ border-color: var(--accent2); background: #10b98114; }}
+  @media (max-width: 780px) {{ .grid4, .grid3, .grid2 {{ grid-template-columns: 1fr; }} }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>WarpLane <span class="badge">v{html.escape(__version__)} &bull; 3-Tier Engine</span></h1>
-      <div class="sub">Destination: <code>{html.escape(str(ctx.upload_root))}</code> &bull; SHA-256 Verified &bull; Chunk-Resumable</div>
+      <h1><span class="live-dot"></span> WarpLane <span class="{mode_cls}">{mode_badge}</span> <span class="badge">v{html.escape(__version__)}</span></h1>
+      <div class="sub">Destination: <code>{html.escape(str(ctx.upload_root))}</code> &bull; SHA-256 Verified &bull; <span id="lv-uptime">Uptime 0s</span></div>
     </div>
     <div class="row" id="ip-selector"></div>
   </div>
 
+  <div id="done-banner" class="done-banner">Transfer Complete — All files verified by SHA-256 and committed safely!</div>
+
   {internet_card_html}
 
   <div class="card">
-    <h2>Live Transfer Monitor <span class="status" id="live-streams" style="margin:0;">0 active streams</span></h2>
+    <h2>Live Telemetry Monitor <span class="status" id="live-streams" style="margin:0;">0 active streams</span></h2>
     <div class="grid4">
-      <div class="metric"><div class="label">Effective Speed</div><div class="val" id="lv-mbps">0.0 Mbps</div><div class="subv" id="lv-mbs">0.00 MiB/s (Peak 0.0)</div></div>
+      <div class="metric"><div class="label">Effective Speed</div><div class="val" id="lv-mbps">0.0 Mbps</div><div class="subv" id="lv-mbs">0.00 MiB/s &bull; Peak 0.0</div></div>
       <div class="metric"><div class="label">Total Received</div><div class="val" id="lv-bytes">0 B</div><div class="subv" id="lv-files">0 files completed</div></div>
-      <div class="metric"><div class="label">Compression Saved</div><div class="val" id="lv-saved">0 B</div><div class="subv" id="lv-wire">Wire: 0.0 Mbps</div></div>
-      <div class="metric"><div class="label">Destination Free</div><div class="val" id="lv-free">-- GB</div><div class="subv" id="lv-err">0 errors</div></div>
+      <div class="metric"><div class="label">Compression Saved</div><div class="val" id="lv-saved">0 B</div><div class="subv" id="lv-wire">Wire: 0.0 Mbps (0%)</div></div>
+      <div class="metric"><div class="label">Destination Free</div><div class="val" id="lv-free">-- GB</div><div class="subv" id="lv-err">0 errors &bull; 0 banned</div></div>
     </div>
-    <canvas id="spark" width="960" height="84"></canvas>
+    <canvas id="spark" width="1020" height="118"></canvas>
+    <div class="legend">
+      <span><span class="lg-dot" style="background:#10b981;"></span>Effective Speed (Uncompressed)</span>
+      <span><span class="lg-dot" style="background:#3b82f6;"></span>Wire Speed (Compressed)</span>
+    </div>
     <div id="active-tags" style="margin-top:8px;"></div>
     <div id="inprog-wrap" style="margin-top:10px; display:none;">
       <div class="status" style="font-weight:600; color:#e6edf3; margin-bottom:4px;">In-Progress Striped Large Files (16 MiB Chunks)</div>
-      <table><thead><tr><th>File</th><th>Size</th><th>Chunks</th><th style="width:160px;">Progress</th></tr></thead><tbody id="inprog-body"></tbody></table>
+      <table><thead><tr><th>File</th><th>Size</th><th>Chunks</th><th style="width:170px;">Progress</th></tr></thead><tbody id="inprog-body"></tbody></table>
     </div>
   </div>
 
   <div class="card">
     <h2>1. LAN / VPN Folder Push (Local Network)</h2>
     <div class="row" style="margin-bottom:10px;">
-      <label class="status" style="margin:0;">Source folder on sender:</label>
-      <input type="text" id="src-path" value="D:\\FolderToSend" style="width:260px;" oninput="updateCommands()">
+      <label class="status" style="margin:0;">Source folder:</label>
+      <input type="text" id="src-path" value="D:\\FolderToSend" style="width:240px;" oninput="updateCommands()">
       <label class="status" style="margin:0;">Streams:</label>
       <select id="cmd-streams" onchange="updateCommands()">
         <option value="0">Auto (RTT-Tuned)</option>
@@ -948,23 +1004,31 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
         <option value="12">12</option>
         <option value="16">16</option>
       </select>
+      <label class="status" style="margin:0;">Speed Cap:</label>
+      <select id="cmd-cap" onchange="updateCommands()">
+        <option value="0" selected>Unlimited</option>
+        <option value="50">50 Mbps</option>
+        <option value="100">100 Mbps</option>
+        <option value="250">250 Mbps</option>
+        <option value="500">500 Mbps</option>
+      </select>
     </div>
     <div class="tabs">
-      <button class="tab active" onclick="showTab('ps', this)">Windows PowerShell (Zero-Install)</button>
-      <button class="tab" onclick="showTab('exe', this)">Windows Standalone EXE</button>
+      <button class="tab active" onclick="showTab('exe', this)">Windows Standalone EXE (GUI + CLI)</button>
+      <button class="tab" onclick="showTab('ps', this)">Windows PowerShell (Zero-Install)</button>
       <button class="tab" onclick="showTab('py', this)">macOS / Linux / Python 3</button>
       <button class="tab" onclick="showTab('verify', this)">SHA-256 Audit</button>
     </div>
-    <div id="pane-ps" class="tab-pane active">
-      <pre id="cmd-ps"></pre>
-      <button onclick="copyEl('cmd-ps', this)">Copy PowerShell Command</button>
-    </div>
-    <div id="pane-exe" class="tab-pane">
+    <div id="pane-exe" class="tab-pane active">
       <pre id="cmd-exe"></pre>
       <div class="row">
         <button onclick="copyEl('cmd-exe', this)">Copy EXE Command</button>
         <a id="dl-exe-link" style="display:{'inline-block' if has_sender_exe else 'none'}; text-decoration:none;"><button class="btn-ok" type="button">Download WarpLane-Sender.exe</button></a>
       </div>
+    </div>
+    <div id="pane-ps" class="tab-pane">
+      <pre id="cmd-ps"></pre>
+      <button onclick="copyEl('cmd-ps', this)">Copy PowerShell Command</button>
     </div>
     <div id="pane-py" class="tab-pane">
       <pre id="cmd-py"></pre>
@@ -976,56 +1040,74 @@ def render_dashboard_html(ctx: WarpLaneContext, request_host: str) -> str:
     </div>
   </div>
 
-  <div class="card">
-    <h2>2. Quick Browser Upload</h2>
-    <div id="dropzone" class="dropzone">
-      <div style="font-weight:600; margin-bottom:6px;">Drag &amp; drop files here, or pick files / a folder</div>
-      <div class="row" style="justify-content:center; margin-top:8px;">
-        <button class="btn2" type="button" onclick="document.getElementById('file-picker').click()">Select Files</button>
-        <button class="btn2" type="button" onclick="document.getElementById('dir-picker').click()">Select Folder</button>
+  <div class="grid2">
+    <div class="card">
+      <h2>2. Quick Browser Upload</h2>
+      <div id="dropzone" class="dropzone">
+        <div style="font-weight:600; margin-bottom:6px;">Drag &amp; drop files here, or pick files / a folder</div>
+        <div class="row" style="justify-content:center; margin-top:8px;">
+          <button class="btn2" type="button" onclick="document.getElementById('file-picker').click()">Select Files</button>
+          <button class="btn2" type="button" onclick="document.getElementById('dir-picker').click()">Select Folder</button>
+        </div>
+        <input type="file" id="file-picker" multiple style="display:none" onchange="uploadBrowserFiles(this.files)">
+        <input type="file" id="dir-picker" webkitdirectory directory multiple style="display:none" onchange="uploadBrowserFiles(this.files)">
+        <div class="status" id="up-status">Ready (great for quick files from phone or laptop)</div>
+        <div class="bar"><div id="up-bar"></div></div>
       </div>
-      <input type="file" id="file-picker" multiple style="display:none" onchange="uploadBrowserFiles(this.files)">
-      <input type="file" id="dir-picker" webkitdirectory directory multiple style="display:none" onchange="uploadBrowserFiles(this.files)">
-      <div class="status" id="up-status">Ready</div>
-      <div class="bar"><div id="up-bar"></div></div>
+    </div>
+
+    <div class="card">
+      <h2>3. Multi-Stream Speedtest</h2>
+      <div class="grid3">
+        <div class="metric"><div class="label">Ping</div><div class="val" id="m-ping" style="font-size:1.1rem;">-- ms</div></div>
+        <div class="metric"><div class="label">Download</div><div class="val" id="m-dl" style="font-size:1.1rem;">-- Mbps</div></div>
+        <div class="metric"><div class="label">Upload</div><div class="val" id="m-ul" style="font-size:1.1rem;">-- Mbps</div></div>
+      </div>
+      <div class="row">
+        <select id="st-streams">
+          <option value="1">1 Stream</option>
+          <option value="4">4 Streams</option>
+          <option value="8" selected>8 Streams</option>
+          <option value="16">16 Streams</option>
+        </select>
+        <button id="btn-test" onclick="runSpeedtest()">Run Speedtest</button>
+      </div>
+      <div class="status" id="st-status">In-memory benchmark (zero disk wear)</div>
+      <div class="bar"><div id="st-bar"></div></div>
     </div>
   </div>
 
   <div class="card">
-    <h2>3. Multi-Stream Network Speedtest (LAN / VPN)</h2>
-    <div class="grid3">
-      <div class="metric"><div class="label">Ping (Median)</div><div class="val" id="m-ping">-- ms</div></div>
-      <div class="metric"><div class="label">Download</div><div class="val" id="m-dl">-- Mbps</div></div>
-      <div class="metric"><div class="label">Upload</div><div class="val" id="m-ul">-- Mbps</div></div>
+    <h2>4. Recent Activity &amp; Received Files <span class="status" id="disk-info" style="margin:0;"></span></h2>
+    <div id="recent-wrap" style="display:none; margin-bottom:12px;">
+      <div class="status" style="font-weight:600; color:#e6edf3; margin-bottom:4px;">Just Received (Live Feed)</div>
+      <div id="recent-pills"></div>
     </div>
-    <div class="row">
-      <select id="st-streams">
-        <option value="1">1 Stream</option>
-        <option value="4">4 Parallel Streams</option>
-        <option value="8" selected>8 Parallel Streams</option>
-        <option value="16">16 Parallel Streams</option>
-      </select>
-      <button id="btn-test" onclick="runSpeedtest()">Run Speedtest</button>
-      <span class="status" id="st-status" style="margin:0;">In-memory test (zero disk wear)</span>
-    </div>
-    <div class="bar"><div id="st-bar"></div></div>
-  </div>
-
-  <div class="card">
-    <h2>4. Received Files &amp; Staging</h2>
-    <div class="row">
-      <button class="btn2" onclick="refreshFiles()">Refresh File List</button>
+    <div class="row" style="margin-bottom:8px;">
+      <input type="search" id="file-filter" placeholder="Filter received files..." style="width:260px;" oninput="renderFilteredFiles()">
+      <button class="btn2" onclick="refreshFiles()">Refresh List</button>
       <button class="btn-ok" onclick="cleanupStaging()">Clean Temporary Staging Files</button>
-      <span class="status" id="disk-info" style="margin:0;"></span>
     </div>
-    <table><thead><tr><th>File</th><th>Size</th></tr></thead><tbody id="file-list"><tr><td colspan="2" style="color:#8b9bb4;">Loading...</td></tr></tbody></table>
+    <table><thead><tr><th>File</th><th style="width:120px;">Size</th></tr></thead><tbody id="file-list"><tr><td colspan="2" style="color:#8b9bb4;">Loading...</td></tr></tbody></table>
   </div>
 </div>
 <script>
 const TOKEN = {json.dumps(ctx.token)};
 const CANDIDATE_HOSTS = {json.dumps(candidate_hosts)};
 let activeHost = {json.dumps(default_host)};
+let allFiles = [];
+let wasPending = false;
+let wasCompleted = false;
 
+function playChime(freq) {{
+  try {{
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ac.createOscillator(), g = ac.createGain();
+    osc.frequency.value = freq || 660; g.gain.value = 0.08;
+    osc.connect(g); g.connect(ac.destination); osc.start();
+    osc.stop(ac.currentTime + 0.16);
+  }} catch (e) {{}}
+}}
 function initIpSelector() {{
   const box = document.getElementById('ip-selector');
   box.innerHTML = '<span class="status" style="margin:0;">Target IP:</span>' + CANDIDATE_HOSTS.map((h) =>
@@ -1044,16 +1126,19 @@ function updateCommands() {{
   const base = 'http://' + activeHost;
   const src = document.getElementById('src-path').value || 'D:\\\\FolderToSend';
   const st = document.getElementById('cmd-streams').value || '8';
+  const cap = parseInt(document.getElementById('cmd-cap').value || '0', 10);
+  const capCli = cap > 0 ? ' --max-mbps ' + cap : '';
+  const capPs = cap > 0 ? ' -MaxMbps ' + cap : '';
+  document.getElementById('cmd-exe').textContent =
+    'WarpLane-Sender.exe --source "' + src + '" --server "' + base + '" --token "' + TOKEN + '" --streams ' + st + capCli;
   document.getElementById('cmd-ps').textContent =
     'irm "' + base + '/send.ps1?token=' + TOKEN + '" -OutFile "$env:TEMP\\\\warplane_send.ps1"; ' +
-    'powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\\\\warplane_send.ps1" -Source "' + src + '" -Streams ' + st;
-  document.getElementById('cmd-exe').textContent =
-    'WarpLane-Sender.exe --source "' + src + '" --server "' + base + '" --token "' + TOKEN + '" --streams ' + st;
+    'powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\\\\warplane_send.ps1" -Source "' + src + '" -Streams ' + st + capPs;
   document.getElementById('cmd-py').textContent =
     'curl -sS "' + base + '/send.py?token=' + TOKEN + '" -o warplane_send.py && ' +
-    'python3 warplane_send.py "' + src.replace(/\\\\/g, '/') + '" --streams ' + st;
+    'python3 warplane_send.py "' + src.replace(/\\\\/g, '/') + '" --streams ' + st + capCli;
   document.getElementById('cmd-verify').textContent =
-    'powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\\\\warplane_send.ps1" -Source "' + src + '" -VerifyOnly';
+    'WarpLane-Sender.exe --source "' + src + '" --server "' + base + '" --token "' + TOKEN + '" --verify-only';
   const dlLink = document.getElementById('dl-exe-link');
   if (dlLink) dlLink.href = base + '/WarpLane-Sender.exe?token=' + encodeURIComponent(TOKEN);
 }}
@@ -1063,13 +1148,18 @@ function fmtBytes(b) {{
   while (v >= 1024 && i < u.length - 1) {{ v /= 1024; i++; }}
   return v.toFixed(i === 0 ? 0 : 2) + ' ' + u[i];
 }}
-function copyEl(id, btn) {{
-  const txt = document.getElementById(id).textContent;
+function fmtUptime(s) {{
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h ? (h + 'h ' + m + 'm') : (m ? (m + 'm ' + r + 's') : (r + 's'));
+}}
+function copyText(txt, btn) {{
   navigator.clipboard.writeText(txt).then(() => {{
     const old = btn.textContent; btn.textContent = 'Copied!';
     setTimeout(() => btn.textContent = old, 1500);
   }});
 }}
+function copyEl(id, btn) {{ copyText(document.getElementById(id).textContent, btn); }}
+function copyVal(id, btn) {{ copyText(document.getElementById(id).value, btn); }}
 async function decideTransfer(accept) {{
   await fetch('/api/approve', {{
     method: 'POST',
@@ -1078,23 +1168,35 @@ async function decideTransfer(accept) {{
   }});
   pollStatus();
 }}
-function drawSpark(hist) {{
+function drawSpark(histRaw, histWire) {{
   const c = document.getElementById('spark'), ctx = c.getContext('2d'), w = c.width, h = c.height;
   ctx.clearRect(0, 0, w, h);
-  const maxV = Math.max(20, ...hist) * 1.15;
-  ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1;
-  for (let i = 1; i <= 3; i++) {{ const y = (h / 4) * i; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }}
-  ctx.beginPath();
-  hist.forEach((v, i) => {{
-    const x = (i / Math.max(1, hist.length - 1)) * w;
-    const y = h - (v / maxV) * (h - 8) - 4;
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  }});
-  ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2.2; ctx.stroke();
-  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
-  const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, 'rgba(16,185,129,0.28)'); grad.addColorStop(1, 'rgba(16,185,129,0.0)');
-  ctx.fillStyle = grad; ctx.fill();
+  const maxV = Math.max(20, ...histRaw, ...(histWire || [])) * 1.18;
+  ctx.strokeStyle = '#182438'; ctx.lineWidth = 1; ctx.fillStyle = '#64748b'; ctx.font = '11px system-ui';
+  for (let i = 1; i <= 3; i++) {{
+    const y = (h / 4) * i;
+    ctx.beginPath(); ctx.setLineDash([4, 4]); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); ctx.setLineDash([]);
+    const lbl = Math.round(maxV * (1 - i / 4)) + ' Mbps';
+    ctx.fillText(lbl, 8, y - 3);
+  }}
+  const plot = (arr, color, fill) => {{
+    if (!arr || !arr.length) return;
+    ctx.beginPath();
+    arr.forEach((v, i) => {{
+      const x = (i / Math.max(1, arr.length - 1)) * w;
+      const y = h - (v / maxV) * (h - 10) - 5;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }});
+    ctx.strokeStyle = color; ctx.lineWidth = 2.2; ctx.stroke();
+    if (fill) {{
+      ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+      const grad = ctx.createLinearGradient(0, 0, 0, h);
+      grad.addColorStop(0, 'rgba(16,185,129,0.28)'); grad.addColorStop(1, 'rgba(16,185,129,0.0)');
+      ctx.fillStyle = grad; ctx.fill();
+    }}
+  }};
+  plot(histRaw, '#10b981', true);
+  plot(histWire, '#3b82f6', false);
 }}
 async function pollStatus() {{
   try {{
@@ -1102,16 +1204,17 @@ async function pollStatus() {{
     if (!r.ok) return;
     const d = await r.json();
     const t = d.telemetry, s = d.storage, sec = d.security || {{}};
+    document.getElementById('lv-uptime').textContent = 'Uptime ' + fmtUptime(t.uptime_sec || 0);
     document.getElementById('lv-mbps').textContent = t.raw_mbps.toFixed(1) + ' Mbps';
-    document.getElementById('lv-mbs').textContent = t.raw_mbs.toFixed(2) + ' MiB/s (Peak ' + t.peak_mbps.toFixed(1) + ' Mbps)';
+    document.getElementById('lv-mbs').textContent = t.raw_mbs.toFixed(2) + ' MiB/s • Peak ' + t.peak_mbps.toFixed(1) + ' Mbps';
     document.getElementById('lv-bytes').textContent = fmtBytes(s.total_received_bytes);
     document.getElementById('lv-files').textContent = s.completed_files.toLocaleString() + ' files done (' + s.in_progress_files + ' in progress)';
     document.getElementById('lv-saved').textContent = fmtBytes(t.compression_saved_bytes);
-    document.getElementById('lv-wire').textContent = 'Wire: ' + t.wire_mbps.toFixed(1) + ' Mbps';
+    document.getElementById('lv-wire').textContent = 'Wire: ' + t.wire_mbps.toFixed(1) + ' Mbps (' + (t.compression_saved_pct || 0) + '% saved)';
     document.getElementById('lv-free').textContent = d.free_gb.toFixed(1) + ' GB';
-    document.getElementById('lv-err').textContent = t.session_errors + ' errors | ' + (sec.banned_count || 0) + ' banned IPs';
+    document.getElementById('lv-err').textContent = t.session_errors + ' errors • ' + (sec.banned_count || 0) + ' banned';
     document.getElementById('live-streams').textContent = t.active_streams + ' active stream(s)';
-    drawSpark(t.history_mbps || []);
+    drawSpark(t.history_mbps || [], t.history_wire_mbps || []);
 
     const abox = document.getElementById('approval-box');
     if (abox) {{
@@ -1120,9 +1223,26 @@ async function pollStatus() {{
         abox.style.display = 'block';
         document.getElementById('approval-text').textContent =
           'Peer ' + pr.peer_ip + ' wants to send ' + pr.files.toLocaleString() + ' files (' + pr.total_h + ').';
+        if (!wasPending) {{ wasPending = true; playChime(784); }}
       }} else {{
         abox.style.display = 'none';
+        wasPending = false;
       }}
+    }}
+
+    if (sec.transfer_completed && !wasCompleted) {{
+      wasCompleted = true;
+      document.getElementById('done-banner').style.display = 'block';
+      playChime(880);
+      refreshFiles();
+    }}
+
+    const rwrap = document.getElementById('recent-wrap'), rpills = document.getElementById('recent-pills');
+    if (t.recent && t.recent.length) {{
+      rwrap.style.display = 'block';
+      rpills.innerHTML = t.recent.slice(0, 12).map(x =>
+        '<span class="pill"><span class="tier-badge">' + x.tier + '</span> ' + x.path.replace(/</g,'&lt;') + ' (' + x.size_h + ')</span>'
+      ).join('');
     }}
 
     const tags = document.getElementById('active-tags');
@@ -1185,7 +1305,8 @@ async function runSpeedtest() {{
     let times = [];
     for (let i = 0; i < 7; i++) {{ const t0 = performance.now(); await fetch('/speedtest/ping?t=' + Date.now() + i, {{ cache: 'no-store' }}); times.push(performance.now() - t0); }}
     times.sort((a, b) => a - b);
-    document.getElementById('m-ping').textContent = times[3].toFixed(1) + ' ms (±' + (times[times.length - 1] - times[0]).toFixed(1) + ')';
+    const medPing = times[3];
+    document.getElementById('m-ping').textContent = medPing.toFixed(1) + ' ms';
     bar.style.width = '20%';
     const totalBytes = streams * perMB * 1048576; let dlBytes = 0; const d0 = performance.now();
     await Promise.all(Array.from({{ length: streams }}, async (_, idx) => {{
@@ -1200,17 +1321,24 @@ async function runSpeedtest() {{
     const ulMbps = (totalBytes * 8) / ((performance.now() - u0) / 1000) / 1e6;
     document.getElementById('m-ul').textContent = ulMbps.toFixed(1) + ' Mbps';
     bar.style.width = '100%';
-    st.textContent = streams + '-stream complete: ~' + (dlMbps / 8).toFixed(1) + ' MB/s down, ~' + (ulMbps / 8).toFixed(1) + ' MB/s up';
+    const rec = medPing < 10 ? 8 : (medPing <= 40 ? 12 : 16);
+    st.textContent = streams + '-stream: ~' + (ulMbps / 8).toFixed(1) + ' MB/s up | Recommended: --streams ' + rec;
   }} catch (e) {{ st.textContent = 'Error: ' + e; }} finally {{ btn.disabled = false; }}
+}}
+function renderFilteredFiles() {{
+  const q = (document.getElementById('file-filter').value || '').toLowerCase();
+  const tb = document.getElementById('file-list');
+  const shown = q ? allFiles.filter(f => f.path.toLowerCase().includes(q)) : allFiles;
+  if (!shown.length) {{ tb.innerHTML = '<tr><td colspan="2" style="color:#8b9bb4;">No matching files.</td></tr>'; return; }}
+  tb.innerHTML = shown.slice(0, 150).map(f => '<tr><td>' + f.path.replace(/</g,'&lt;') + '</td><td>' + f.size_h + '</td></tr>').join('');
 }}
 async function refreshFiles() {{
   try {{
-    const r = await fetch('/api/files?token=' + encodeURIComponent(TOKEN) + '&limit=100');
+    const r = await fetch('/api/files?token=' + encodeURIComponent(TOKEN) + '&limit=500');
     const d = await r.json();
-    document.getElementById('disk-info').textContent = 'Total on disk: ' + d.total_count.toLocaleString() + ' files | Free: ' + d.free_gb.toFixed(1) + ' GB';
-    const tb = document.getElementById('file-list');
-    if (!d.files.length) {{ tb.innerHTML = '<tr><td colspan="2" style="color:#8b9bb4;">No files received yet.</td></tr>'; return; }}
-    tb.innerHTML = d.files.map(f => '<tr><td>' + f.path.replace(/</g,'&lt;') + '</td><td>' + f.size_h + '</td></tr>').join('');
+    allFiles = d.files || [];
+    document.getElementById('disk-info').textContent = d.total_count.toLocaleString() + ' files on disk • ' + d.free_gb.toFixed(1) + ' GB free';
+    renderFilteredFiles();
   }} catch (e) {{}}
 }}
 async function cleanupStaging() {{
@@ -1622,6 +1750,11 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
             self.ctx.security.mark_complete()
             self.ctx.log("Sender signaled transfer completion.")
             self._send_json(200, {"ok": True})
+            if self.ctx.on_complete_callback:
+                try:
+                    threading.Thread(target=self.ctx.on_complete_callback, daemon=True).start()
+                except Exception:
+                    pass
             return
 
         if path == "/speedtest/upload":
@@ -1792,6 +1925,8 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
 
             if committed:
                 self.ctx.state.mark_completed_many(committed)
+                for (r_p, f_sz, _, _) in committed[-5:]:
+                    self.ctx.telemetry.record_recent(r_p, f_sz, "BATCH")
 
             self.ctx.telemetry.record_bytes(max(total_file_bytes, len(raw)), len(wire_data))
             self.ctx.telemetry.record_event(files=len(committed), batches=1)
@@ -1841,6 +1976,7 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
                     tmp_path.unlink(missing_ok=True)
 
             self.ctx.state.mark_completed(canonical_rel, expected_size, mtime_ms, actual_sha)
+            self.ctx.telemetry.record_recent(canonical_rel, expected_size, "FILE")
             self.ctx.telemetry.record_bytes(expected_size, len(wire_data))
             self.ctx.telemetry.record_event(files=1)
             self._send_json(201, {"status": "complete", "path": canonical_rel, "bytes": expected_size})
@@ -1930,6 +2066,7 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
                     set_file_mtime(part_path, mtime_ms)
                     atomic_replace(part_path, dest)
                     self.ctx.state.mark_completed(canonical_rel, file_size, mtime_ms, f"chunks:{manifest_sha}")
+                    self.ctx.telemetry.record_recent(canonical_rel, file_size, "CHUNK")
                     finalized = True
 
             if finalized:
@@ -2054,6 +2191,7 @@ class WarpLaneHandler(BaseHTTPRequestHandler):
                     tmp_path.unlink(missing_ok=True)
             mtime_ms = int(dest.stat().st_mtime * 1000)
             self.ctx.state.mark_completed(canonical_rel, written, mtime_ms, h.hexdigest())
+            self.ctx.telemetry.record_recent(canonical_rel, written, "WEB")
             self.ctx.telemetry.record_bytes(written, written)
             self.ctx.telemetry.record_event(files=1)
             elapsed = max(time.monotonic() - t0, 0.001)
@@ -2220,6 +2358,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-upnp", action="store_true", help="Skip automatic UPnP/NAT-PMP mapping (use manual port forward or IPv6)")
     ap.add_argument("--external-host", default="", help="Override external IP/hostname encoded into the warp:// Invite Code")
     ap.add_argument("--auto-accept", action="store_true", help="Automatically approve incoming Internet P2P transfer without interactive prompt")
+    ap.add_argument("--auto-close", action="store_true", help="Automatically shut down and unmap UPnP port 3s after transfer completes")
     ap.add_argument("--version", action="version", version=f"WarpLane {__version__}")
     return ap
 
@@ -2246,6 +2385,14 @@ def cli_main(argv: list[str] | None = None) -> int:
                 pass
         threading.Thread(target=_prompt, daemon=True).start()
 
+    stop_event = threading.Event()
+
+    def on_cli_complete() -> None:
+        if args.auto_close:
+            print("\n  Transfer complete! Auto-closing server and removing UPnP mapping in 3s...", flush=True)
+            time.sleep(3.0)
+            stop_event.set()
+
     ctx = WarpLaneContext(
         upload_root=Path(args.dest),
         host=args.host,
@@ -2257,8 +2404,10 @@ def cli_main(argv: list[str] | None = None) -> int:
         p2p_port=args.p2p_port or None,
         require_approval=(args.internet and not args.auto_accept),
         on_pending_callback=on_cli_pending if (args.internet and not args.auto_accept) else None,
+        on_complete_callback=on_cli_complete if args.auto_close else None,
         use_upnp=not args.no_upnp,
         external_host_override=args.external_host,
+        auto_close=args.auto_close,
     )
 
     inhibit = (not args.no_sleep_inhibit) and (os.environ.get("WARPLANE_NO_SLEEP_INHIBIT") != "1")
@@ -2293,7 +2442,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{ctx.port}/")).start()
 
     try:
-        while True:
+        while not stop_event.is_set():
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("\nShutting down WarpLane cleanly...", flush=True)

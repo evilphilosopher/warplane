@@ -3,7 +3,7 @@
 > **Ultra-fast, resumable, SHA-256 verified multi-tier file transfer engine for LAN, Wi-Fi, VPN, and Hardened Direct Internet P2P (TLS 1.3 + Auto UPnP).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.1.0-3b82f6.svg)](https://github.com/evilphilosopher/warplane/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-3b82f6.svg)](https://github.com/evilphilosopher/warplane/releases/latest)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3b82f6.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-8b5cf6.svg)](#quick-start)
 [![Website](https://img.shields.io/badge/Project%20Page-GitHub%20Pages-0ea5e9.svg)](https://evilphilosopher.github.io/warplane/)
@@ -31,14 +31,15 @@ Transferring a **200+ GB folder with thousands of mixed-size files** (bytes, KBs
 
 ## Key Features
 
-- **Hardened Direct Internet P2P (v1.1.0)** — No central relay bottleneck! Pure-stdlib **UPnP IGD + NAT-PMP (RFC 6886) + IPv6 Direct** automatically maps a random high ephemeral port (`42000–59999`) with a rolling 10-minute lease and auto-unmaps on exit. Detects Double-NAT and ISP CGNAT automatically.
+- **Native Dark-Mode Desktop GUIs on BOTH Sides (v1.2.0)** — Double-click **`WarpLane-Server.exe`** for a live sparkline dashboard, 1-click Copy Share Message, inline Accept/Reject banner, Open Folder, Firewall Helper, and Auto-Close; double-click **`WarpLane-Sender.exe`** (~55 KB!) for a native WinForms Dark GUI with **Drag-and-Drop folders**, live GDI+ speed sparkline, **Pause/Resume**, and **Live Bandwidth Limiter** (`50–500 Mbps` or `Unlimited`)!
+- **Hardened Direct Internet P2P** — No central relay bottleneck! Pure-stdlib **UPnP IGD + NAT-PMP (RFC 6886) + IPv6 Direct** automatically maps a random high ephemeral port (`42000–59999`) with a rolling 10-minute lease and auto-unmaps on exit. Detects Double-NAT and ISP CGNAT automatically.
 - **Zero-Trust Internet Security** — Fresh ephemeral **TLS 1.3** ECDSA P-256 cert per session with **SHA-256 certificate pinning** inside the `warp://1:...` Invite Code, split localhost/public surface (no public Web UI or scripts), silent drop on probes, per-IP auto-ban, single-peer lock, and explicit **Receiver Accept/Reject** approval before a single byte is written.
 - **RTT-Aware Auto-Stream Tuning** — Automatically probes median latency and dials in `8 / 12 / 16` parallel Keep-Alive streams to overcome high-BDP Internet latency and packet loss.
 - **3-Tier Adaptive Transfer Engine** — Small files (`< 2 MiB`) pack into `WPL1` streaming binary bundles; medium files (`2–32 MiB`) stream whole; large files (`> 32 MiB`) split into **16 MiB parallel striped chunks** scheduled largest-first.
 - **Exact Chunk-Level Resume** — Crash-safe **SQLite WAL** staging tracks every verified file and 16 MiB chunk. Survives Wi-Fi drops, VPN reconnects, Ctrl+C, and full reboots with zero wasted bytes.
 - **In-Flight SHA-256 + Batched Audit** — Every chunk and file is SHA-256 verified in memory before touching the destination directory, plus an optional `--verify-only` full disk-to-disk audit.
 - **Adaptive 32 KiB Entropy-Probed Compression** — Samples each chunk in ~0.1 ms; skips already-compressed media/archives and GZip-compresses text, configs, shaders, and raw assets on the fly.
-- **Native Desktop GUI + Standalone Windows EXEs + Cross-Platform Python** — Double-click `WarpLane-Server.exe` (14 MB) and `WarpLane-Sender.exe` (~35 KB) on Windows, or run natively on macOS/Linux with Python 3.10+.
+- **Native Desktop GUI + Standalone Windows EXEs + Cross-Platform Python** — Double-click `WarpLane-Server.exe` (~15.8 MB) and `WarpLane-Sender.exe` (~55 KB) on Windows for full GUI mode (or pass flags for headless CLI), or run natively on macOS/Linux with Python 3.10+.
 
 ---
 
@@ -149,6 +150,7 @@ Open `http://<RECEIVER_IP>:8899/` from any browser (desktop or mobile) to drag &
 | `--no-upnp` | Off | Skip automatic UPnP/NAT-PMP (use manual forward or IPv6) |
 | `--external-host <ip>` | Auto-detected | Override public IP/domain encoded in Invite Code |
 | `--auto-accept` | Off | Skip interactive Accept/Reject prompt in `--internet` mode |
+| `--auto-close` | Off | Automatically shut down and remove UPnP mapping 3s after transfer completes |
 | `-p, --port <int>` | `8899` | LAN port (or localhost-only dashboard port in `--internet` mode) |
 | `-t, --token <str>` | Auto-generated | Custom access token |
 | `--min-free-gb <float>` | `5.0` | Reject uploads below free-disk floor (HTTP 507) |
@@ -165,6 +167,8 @@ Open `http://<RECEIVER_IP>:8899/` from any browser (desktop or mobile) to drag &
 | `-t, --token <str>` | `-Token <str>` | Injected | Access token |
 | `-n, --streams <int>` | `-Streams <int>` | `0` (Auto for Invite) / `8` (LAN) | Parallel streams (`0` = RTT auto-tuned `8/12/16`) |
 | `-c, --chunk-mb <int>` | `-ChunkMB <int>` | `16` | Large-file chunk size in MiB (`4–64`) |
+| `--max-mbps <num>` | `-MaxMbps <num>` | `0` (Unlimited) | Optional upload speed cap in Mbps (live-adjustable in Sender GUI) |
+| `--gui` | — | Auto on EXE double-click | Launch Native Dark-Mode Sender Desktop GUI |
 | `--no-compress` | `-NoCompress` | Off | Disable adaptive 32 KiB entropy-probed GZip |
 | `--verify-only` | `-VerifyOnly` | Off | Batched full-file SHA-256 audit only |
 | `--verify-after` | `-VerifyAfter` | Off | Run full SHA-256 audit right after transfer |

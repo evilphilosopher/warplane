@@ -14,6 +14,7 @@ param(
     [string]$CertPin = "",
     [int]$Streams = -1,
     [int]$ChunkMB = 16,
+    [double]$MaxMbps = 0,
     [switch]$NoCompress,
     [switch]$VerifyOnly,
     [switch]$VerifyAfter
@@ -196,13 +197,18 @@ namespace WarpLane {
         private int _streams;
         private readonly bool _autoStreams, _enableCompress;
         private readonly int _chunkUnit;
+        private readonly double _maxBytesPerSec;
+        private readonly object _rateLock = new object();
+        private double _rateTokens;
+        private readonly Stopwatch _rateSw = Stopwatch.StartNew();
+        private double _rateLastSec;
         private long _totalTargetBytes, _alreadyDoneBytes, _sentRawBytes, _sentWireBytes;
         private int _totalTargetFiles, _completedFiles, _retries, _failedItems;
         private volatile bool _fatalStop;
         private string _fatalReason;
         private readonly object _consoleLock = new object();
 
-        public TurboSenderV11(string sourceRoot, string serverUrl, string token, int streams, int chunkMB, bool enableCompress, string certPin) {
+        public TurboSenderV11(string sourceRoot, string serverUrl, string token, int streams, int chunkMB, bool enableCompress, string certPin, double maxMbps) {
             _sourceRoot = Path.GetFullPath(sourceRoot).TrimEnd('\\', '/');
             _baseUrl = serverUrl.TrimEnd('/');
             _token = token;
@@ -212,6 +218,8 @@ namespace WarpLane {
             _streams = _autoStreams ? 8 : Math.Max(1, Math.Min(32, streams));
             _chunkUnit = Math.Max(4, Math.Min(64, chunkMB)) * 1024 * 1024;
             _enableCompress = enableCompress;
+            _maxBytesPerSec = maxMbps > 0 ? (maxMbps * 1000000.0 / 8.0) : 0.0;
+            _rateLastSec = _rateSw.Elapsed.TotalSeconds;
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)12288 | (SecurityProtocolType)3072; }
             catch { try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { } }
             ServicePointManager.DefaultConnectionLimit = 64;
@@ -285,7 +293,27 @@ namespace WarpLane {
             req.ContentType = "application/octet-stream"; req.ContentLength = bodyLen;
             if (isGzip) req.Headers["Content-Encoding"] = "gzip";
             if (extraHeaders != null) foreach (var kv in extraHeaders) req.Headers[kv.Key] = kv.Value;
-            using (var rs = req.GetRequestStream()) { if (bodyLen > 0) rs.Write(body, 0, bodyLen); }
+            using (var rs = req.GetRequestStream()) {
+                int off = 0;
+                while (off < bodyLen) {
+                    int n = Math.Min(262144, bodyLen - off);
+                    if (_maxBytesPerSec > 0) {
+                        while (true) {
+                            int waitMs = 0;
+                            lock (_rateLock) {
+                                double now = _rateSw.Elapsed.TotalSeconds;
+                                _rateTokens = Math.Min(_maxBytesPerSec * 0.5, _rateTokens + Math.Max(0.0, now - _rateLastSec) * _maxBytesPerSec);
+                                _rateLastSec = now;
+                                if (_rateTokens >= n) { _rateTokens -= n; break; }
+                                waitMs = Math.Max(5, Math.Min(250, (int)((n - _rateTokens) / _maxBytesPerSec * 1000.0)));
+                            }
+                            Thread.Sleep(waitMs);
+                        }
+                    }
+                    rs.Write(body, off, n);
+                    off += n;
+                }
+            }
             using (var resp = (HttpWebResponse)req.GetResponse())
             using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) return sr.ReadToEnd();
         }
@@ -605,7 +633,7 @@ if (-not ("WarpLane.TurboSenderV11" -as [type])) {
     Add-Type -TypeDefinition $csharpSource -Language CSharp
 }
 
-$sender = New-Object WarpLane.TurboSenderV11($Source, $Server, $Token, $Streams, $ChunkMB, (-not $NoCompress.IsPresent), $CertPin)
+$sender = New-Object WarpLane.TurboSenderV11($Source, $Server, $Token, $Streams, $ChunkMB, (-not $NoCompress.IsPresent), $CertPin, $MaxMbps)
 if ($VerifyOnly.IsPresent) { exit $sender.RunVerifyOnly() }
 $rc = $sender.RunTransfer()
 if ($rc -eq 0 -and $VerifyAfter.IsPresent) { $rc = $sender.RunVerifyOnly() }

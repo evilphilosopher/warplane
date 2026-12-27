@@ -26,8 +26,8 @@ if (-not $SkipSender) {
     }
     $csSrc = Join-Path $RepoRoot "src\warplane\WarpLaneSender.cs"
     $senderOut = Join-Path $DistDir "WarpLane-Sender.exe"
-    Write-Host "[1/3] Compiling WarpLane-Sender.exe..." -ForegroundColor Cyan
-    & $csc /nologo /optimize+ /platform:anycpu /target:exe "/out:$senderOut" $csSrc
+    Write-Host "[1/3] Compiling WarpLane-Sender.exe (Native WinForms Dark GUI + CLI)..." -ForegroundColor Cyan
+    & $csc /nologo /optimize+ /platform:anycpu /target:exe /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$senderOut" $csSrc
     if ($LASTEXITCODE -ne 0) { throw "csc.exe failed with exit code $LASTEXITCODE" }
     $szKB = [math]::Round((Get-Item $senderOut).Length / 1KB, 1)
     Write-Host "      Built $senderOut ($szKB KB)" -ForegroundColor Green

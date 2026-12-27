@@ -210,6 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cert-pin", default="", help="Optional 64-hex SHA-256 TLS cert pin")
     ap.add_argument("-n", "--streams", type=int, default=-1, help="Parallel streams (0 = Auto RTT-tuned)")
     ap.add_argument("-c", "--chunk-mb", type=int, default=16, help="Large-file chunk size in MiB (default: 16)")
+    ap.add_argument("--max-mbps", type=float, default=0.0, help="Optional upload speed cap in Mbps (0 = unlimited)")
     ap.add_argument("--no-compress", action="store_true", help="Disable adaptive GZip compression")
     ap.add_argument("--verify-only", action="store_true", help="Audit SHA-256 hashes without transferring")
     ap.add_argument("--verify-after", action="store_true", help="Run full SHA-256 audit immediately after transfer")
@@ -454,6 +455,24 @@ def main(argv: list[str] | None = None) -> int:
         stats = {"raw": 0, "wire": 0, "files": skipped_files, "retries": 0, "failed": 0}
         fatal = {"stop": False, "msg": ""}
         batch_sem = threading.Semaphore(min(2, max(1, streams)))
+        rate_lock = threading.Lock()
+        rate_bps = (args.max_mbps * 1e6 / 8.0) if args.max_mbps and args.max_mbps > 0 else 0.0
+        rate_state = {"tokens": 0.0, "last": time.monotonic()}
+
+        def throttle(nbytes: int) -> None:
+            if rate_bps <= 0:
+                return
+            while not fatal["stop"]:
+                with rate_lock:
+                    now = time.monotonic()
+                    rate_state["tokens"] = min(rate_bps * 0.5, rate_state["tokens"] + (now - rate_state["last"]) * rate_bps)
+                    rate_state["last"] = now
+                    if rate_state["tokens"] >= nbytes:
+                        rate_state["tokens"] -= nbytes
+                        return
+                    wait_s = max(0.005, min(0.25, (nbytes - rate_state["tokens"]) / rate_bps))
+                time.sleep(wait_s)
+
         t0 = time.monotonic()
 
         def worker():
@@ -488,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
                                 hdrs = {"Content-Type": "application/octet-stream"}
                                 if is_gz:
                                     hdrs["Content-Encoding"] = "gzip"
+                                throttle(len(payload))
                                 st, resp = client.request("POST", "/api/upload-batch", payload, hdrs)
                                 if st in (401, 403, 507):
                                     fatal["stop"] = True
@@ -515,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
                                 }
                                 if is_gz:
                                     hdrs["Content-Encoding"] = "gzip"
+                                throttle(len(payload))
                                 st, resp = client.request("PUT", "/api/upload-file", payload, hdrs)
                                 if st in (401, 403, 507):
                                     fatal["stop"] = True
@@ -549,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
                                 }
                                 if is_gz:
                                     hdrs["Content-Encoding"] = "gzip"
+                                throttle(len(payload))
                                 st, resp = client.request("PUT", "/api/upload-chunk", payload, hdrs)
                                 if st in (401, 403, 507):
                                     fatal["stop"] = True

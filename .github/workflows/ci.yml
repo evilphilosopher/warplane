@@ -30,7 +30,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /nologo /optimize+ /platform:anycpu /target:exe /out:dist\WarpLane-Sender.exe src\warplane\WarpLaneSender.cs
+          & $csc /nologo /optimize+ /platform:anycpu /target:exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:dist\WarpLane-Sender.exe src\warplane\WarpLaneSender.cs
 
       - name: Run End-to-End Test Suite
         run: python -m unittest discover -s tests -v
