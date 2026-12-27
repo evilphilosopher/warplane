@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.spec
+.venv/
+venv/
+.pytest_cache/
+
+# WarpLane runtime files (never commit tokens or local data!)
+warplane_config.json
+portal_config.json
+.warplane_staging/
+WarpLane_Received/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "warplane"
+version = "1.0.0"
+description = "Ultra-fast, resumable, SHA-256 verified multi-tier file transfer engine for LAN, Wi-Fi, and Site-to-Site VPNs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "evilphilosopher" }
+]
+keywords = [
+    "file-transfer",
+    "lan",
+    "vpn",
+    "high-speed",
+    "resumable",
+    "sha256",
+    "chunked-upload",
+    "speedtest",
+    "networking",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: File Sharing",
+    "Topic :: System :: Networking",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://evilphilosopher.github.io/warplane/"
+Repository = "https://github.com/evilphilosopher/warplane"
+Issues = "https://github.com/evilphilosopher/warplane/issues"
+
+[project.scripts]
+warplane = "warplane.__main__:main"
+warplane-server = "warplane.server:cli_main"
+warplane-send = "warplane.send:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+warplane = ["send.ps1", "send.py"]

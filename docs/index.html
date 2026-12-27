@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WarpLane — Ultra-Fast Resumable LAN &amp; VPN File Transfer Engine</title>
+<meta name="description" content="Transfer 200+ GB folders with thousands of mixed-size files over LAN, Wi-Fi, or VPN at full line rate with 3-tier chunking, exact chunk resume, and SHA-256 verification.">
+<style>
+  :root {
+    --bg: #070b14;
+    --surface: #0f1726;
+    --surface2: #141f33;
+    --border: #1e2d47;
+    --text: #e6edf7;
+    --muted: #93a4be;
+    --blue: #3b82f6;
+    --cyan: #06b6d4;
+    --green: #10b981;
+    --purple: #8b5cf6;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    background: radial-gradient(circle at 18% 0%, #132240 0%, var(--bg) 45%), var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+  }
+  a { color: #60a5fa; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .container { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+
+  /* Nav */
+  nav {
+    position: sticky; top: 0; z-index: 20;
+    backdrop-filter: blur(12px);
+    background: rgba(7, 11, 20, 0.82);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner {
+    display: flex; align-items: center; justify-content: space-between;
+    height: 62px; gap: 16px;
+  }
+  .brand { font-size: 1.2rem; font-weight: 800; letter-spacing: -0.02em; color: #fff; display: flex; align-items: center; gap: 8px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: linear-gradient(135deg, var(--blue), var(--green)); box-shadow: 0 0 12px var(--green); }
+  .nav-links { display: flex; gap: 22px; font-size: 0.9rem; font-weight: 500; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover { color: #fff; text-decoration: none; }
+
+  /* Hero */
+  .hero { padding: 72px 0 54px; text-align: center; }
+  .pill-badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 14px; border-radius: 99px;
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    color: #34d399; font-size: 0.8rem; font-weight: 600;
+    margin-bottom: 18px;
+  }
+  .hero h1 {
+    font-size: clamp(2.1rem, 4.8vw, 3.6rem);
+    line-height: 1.1; margin: 0 auto 18px; max-width: 840px;
+    letter-spacing: -0.03em;
+    background: linear-gradient(135deg, #ffffff 30%, #93c5fd 70%, #34d399 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hero p {
+    font-size: 1.12rem; color: var(--muted);
+    max-width: 680px; margin: 0 auto 30px;
+  }
+  .cta-row { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 12px 22px; border-radius: 10px; font-weight: 700; font-size: 0.95rem;
+    cursor: pointer; border: 0; transition: transform 0.12s, filter 0.15s;
+  }
+  .btn:hover { transform: translateY(-1px); filter: brightness(1.08); text-decoration: none; }
+  .btn-primary { background: linear-gradient(135deg, var(--blue), #2563eb); color: #fff; box-shadow: 0 8px 26px rgba(59, 130, 246, 0.35); }
+  .btn-secondary { background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
+
+  .stat-strip {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;
+    margin-top: 46px;
+  }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px 14px; text-align: center;
+  }
+  .stat-card .num { font-size: 1.55rem; font-weight: 800; color: var(--green); }
+  .stat-card .lbl { font-size: 0.82rem; color: var(--muted); margin-top: 2px; }
+
+  /* Sections */
+  section { padding: 54px 0; }
+  .sec-title { font-size: 1.85rem; margin: 0 0 8px; letter-spacing: -0.02em; text-align: center; }
+  .sec-sub { color: var(--muted); text-align: center; max-width: 660px; margin: 0 auto 34px; font-size: 0.98rem; }
+
+  /* Tier Cards */
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 22px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 1.12rem; }
+  .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+  .tag {
+    display: inline-block; padding: 3px 10px; border-radius: 99px;
+    font-size: 0.72rem; font-weight: 700; margin-bottom: 10px;
+    letter-spacing: 0.04em; text-transform: uppercase;
+  }
+  .tag-blue { background: rgba(59,130,246,0.16); color: #60a5fa; border: 1px solid rgba(59,130,246,0.35); }
+  .tag-purple { background: rgba(139,92,246,0.16); color: #a78bfa; border: 1px solid rgba(139,92,246,0.35); }
+  .tag-green { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
+
+  /* Interactive Quickstart */
+  .tabs { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  .tab-btn {
+    background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+    padding: 9px 16px; border-radius: 10px; font-weight: 600; font-size: 0.88rem; cursor: pointer;
+  }
+  .tab-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .tab-panel { display: none; max-width: 860px; margin: 0 auto; }
+  .tab-panel.active { display: block; }
+  .code-box {
+    position: relative; background: #060a12; border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; margin: 10px 0 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.84rem; color: #c9d8ef; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .copy-btn {
+    position: absolute; top: 8px; right: 8px;
+    background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: 0.75rem; font-weight: 600; cursor: pointer;
+  }
+  .copy-btn:hover { background: var(--blue); border-color: var(--blue); }
+
+  /* Table */
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%; border-collapse: collapse; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 12px; overflow: hidden; font-size: 0.9rem;
+  }
+  th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { background: var(--surface2); color: #fff; font-weight: 700; }
+  td { color: var(--muted); }
+  tr:last-child td { border-bottom: 0; }
+  .yes { color: var(--green); font-weight: 700; }
+  .no { color: #f87171; }
+
+  /* Footer */
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 32px 0 46px; color: var(--muted); font-size: 0.88rem;
+  }
+  .foot-inner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+
+  @media (max-width: 820px) {
+    .stat-strip { grid-template-columns: repeat(2, 1fr); }
+    .grid3, .grid2 { grid-template-columns: 1fr; }
+    .nav-links { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="container nav-inner">
+    <a class="brand" href="#"><span class="brand-dot"></span> WarpLane</a>
+    <div class="nav-links">
+      <a href="#architecture">3-Tier Engine</a>
+      <a href="#features">Features</a>
+      <a href="#quickstart">Quick Start</a>
+      <a href="#compare">Comparison</a>
+      <a href="https://github.com/evilphilosopher/warplane">GitHub</a>
+    </div>
+    <a class="btn btn-primary" style="padding:8px 14px; font-size:0.84rem;" href="https://github.com/evilphilosopher/warplane/releases/latest">Download EXE</a>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="container">
+    <div class="pill-badge">v1.0.0 &bull; Open Source MIT &bull; Zero Runtime Dependencies</div>
+    <h1>Saturate Your LAN, Wi-Fi, or VPN With Zero Wasted Bytes</h1>
+    <p>
+      WarpLane is a high-speed, chunk-resumable, SHA-256 verified file transfer engine engineered for massive
+      mixed-size folders — from thousands of tiny config files to 50+ GB archives.
+    </p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="https://github.com/evilphilosopher/warplane/releases/latest">Download Windows EXEs</a>
+      <a class="btn btn-secondary" href="#quickstart">Zero-Install 1-Liner</a>
+      <a class="btn btn-secondary" href="https://github.com/evilphilosopher/warplane">View Source on GitHub</a>
+    </div>
+
+    <div class="stat-strip">
+      <div class="stat-card"><div class="num">3-Tier</div><div class="lbl">Batch + Whole + 16 MiB Striped Chunks</div></div>
+      <div class="stat-card"><div class="num">16 MiB</div><div class="lbl">Exact Chunk-Level SQLite WAL Resume</div></div>
+      <div class="stat-card"><div class="num">SHA-256</div><div class="lbl">In-Flight Verification on Every Byte</div></div>
+      <div class="stat-card"><div class="num">~32 KB</div><div class="lbl">Native Zero-Dependency Windows Sender</div></div>
+    </div>
+  </div>
+</header>
+
+<section id="architecture">
+  <div class="container">
+    <h2 class="sec-title">Built Like a Network Specialist's Dream Tool</h2>
+    <p class="sec-sub">
+      One-size-fits-all transfer tools choke on either 5,000 tiny files or single 40 GB archives.
+      WarpLane automatically classifies every file into the optimal transport lane.
+    </p>
+    <div class="grid3">
+      <div class="card">
+        <span class="tag tag-blue">Tier 1 &bull; &lt; 2 MiB</span>
+        <h3>Streaming Binary Bundles</h3>
+        <p>
+          Packs up to 128 small files (8 MiB) into a single <code>WPL1</code> binary stream over persistent
+          HTTP/1.1 Keep-Alive. Collapses 5,000 round-trips into ~40 requests — eliminating VPN latency stalls.
+        </p>
+      </div>
+      <div class="card">
+        <span class="tag tag-purple">Tier 2 &bull; 2–32 MiB</span>
+        <h3>Atomic Keep-Alive Streams</h3>
+        <p>
+          Uploads medium files intact across the shared Keep-Alive worker pool without chunking overhead.
+          Verified in memory via SHA-256 and atomically promoted only when 100% intact.
+        </p>
+      </div>
+      <div class="card">
+        <span class="tag tag-green">Tier 3 &bull; &gt; 32 MiB</span>
+        <h3>Parallel 16 MiB Striped Chunks</h3>
+        <p>
+          Splits multi-GB files into 16 MiB chunks pushed concurrently across 8+ streams, scheduled
+          largest-first. Saturates high-BDP VPN pipes and resumes from the exact missing chunk after drops.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="container">
+    <h2 class="sec-title">Everything Required for Worry-Free 200+ GB Transfers</h2>
+    <p class="sec-sub">Engineered to survive Wi-Fi hiccups, VPN reconnects, accidental Ctrl+C, and full reboots.</p>
+    <div class="grid2">
+      <div class="card">
+        <h3>Adaptive 32 KiB Entropy-Probed Compression</h3>
+        <p>Probes each chunk in ~0.1 ms. Already-compressed media &amp; archives stream raw at full line rate; compressible configs, logs, XML/JSON, shaders, and raw assets are GZip-compressed on the fly.</p>
+      </div>
+      <div class="card">
+        <h3>Crash-Safe SQLite WAL Staging</h3>
+        <p>Partial large files stay isolated in <code>.warplane_staging/</code> until all chunks pass SHA-256 verification. Your destination directory stays 100% clean — zero corrupt half-written files.</p>
+      </div>
+      <div class="card">
+        <h3>Live Web Dashboard &amp; Multi-Stream Speedtest</h3>
+        <p>Monitor effective vs. wire Mbps, 60-second throughput sparkline, active stream pills, compression savings, and benchmark 1 / 4 / 8 / 16 parallel streams in memory before transferring.</p>
+      </div>
+      <div class="card">
+        <h3>Auto-Reconnect, Sleep Prevention &amp; Disk Guard</h3>
+        <p>Exponential-backoff retries (60&times;) ride out transient VPN/Wi-Fi drops automatically, keeps both Windows PCs awake during transfers, and stops safely if destination free space drops below 5 GiB.</p>
+      </div>
+      <div class="card">
+        <h3>Native Desktop GUI + Headless CLI</h3>
+        <p>Double-click <code>WarpLane-Server.exe</code> for a clean desktop setup window with folder browse, auto-IP detection, and 1-click command copy — or pass CLI flags on servers and scripts.</p>
+      </div>
+      <div class="card">
+        <h3>Batched Disk-to-Disk SHA-256 Audit</h3>
+        <p>Run <code>--verify-only</code> or <code>--verify-after</code> to cryptographically audit every single file on both machines in parallel batches for 100% mathematical certainty.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="quickstart">
+  <div class="container">
+    <h2 class="sec-title">Up and Running in 30 Seconds</h2>
+    <p class="sec-sub">Choose your favorite workflow — native Windows EXEs, a zero-install PowerShell 1-liner, or pure Python 3.</p>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="openTab('win-exe', this)">Windows EXEs</button>
+      <button class="tab-btn" onclick="openTab('win-ps', this)">Zero-Install PowerShell</button>
+      <button class="tab-btn" onclick="openTab('py', this)">macOS / Linux / Python</button>
+      <button class="tab-btn" onclick="openTab('audit', this)">SHA-256 Audit</button>
+    </div>
+
+    <div id="tab-win-exe" class="tab-panel active">
+      <div class="card">
+        <h3>1. Start Receiver (`WarpLane-Server.exe`)</h3>
+        <p>Double-click <code>WarpLane-Server.exe</code> for the GUI launcher, or run headless in terminal:</p>
+        <div class="code-box"><button class="copy-btn" onclick="copyCode(this)">Copy</button>WarpLane-Server.exe --dest "C:\WarpLane_Received" --port 8899 --open-browser</div>
+        <h3 style="margin-top:16px;">2. Start Sender (`WarpLane-Sender.exe`)</h3>
+        <p>Double-click <code>WarpLane-Sender.exe</code> for interactive mode, or run via CLI:</p>
+        <div class="code-box"><button class="copy-btn" onclick="copyCode(this)">Copy</button>WarpLane-Sender.exe --source "D:\FolderToSend" --server "http://192.168.1.50:8899" --token "YOUR_TOKEN" --streams 8</div>
+      </div>
+    </div>
+
+    <div id="tab-win-ps" class="tab-panel">
+      <div class="card">
+        <h3>Zero-Install PowerShell Sender (No Admin, No Downloads Needed)</h3>
+        <p>Paste the 1-liner copied from your receiver's Web Dashboard into Windows PowerShell on the sending PC:</p>
+        <div class="code-box"><button class="copy-btn" onclick="copyCode(this)">Copy</button>irm "http://192.168.1.50:8899/send.ps1?token=YOUR_TOKEN" -OutFile "$env:TEMP\warplane_send.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\warplane_send.ps1" -Source "D:\FolderToSend" -Streams 8</div>
+        <p>Compiles native multi-threaded .NET C# in memory on Windows PowerShell 5.1+ and PowerShell 7+.</p>
+      </div>
+    </div>
+
+    <div id="tab-py" class="tab-panel">
+      <div class="card">
+        <h3>Cross-Platform Pure Python 3 (Zero External Packages)</h3>
+        <div class="code-box"><button class="copy-btn" onclick="copyCode(this)">Copy</button>git clone https://github.com/evilphilosopher/warplane.git
+cd warplane && pip install -e .
+
+# Receiver
+warplane server --dest "/path/to/received" --port 8899
+
+# Sender (macOS / Linux / Windows)
+warplane send "/path/to/folder" --server "http://192.168.1.50:8899" --token "YOUR_TOKEN" --streams 8</div>
+      </div>
+    </div>
+
+    <div id="tab-audit" class="tab-panel">
+      <div class="card">
+        <h3>Full Post-Transfer Disk-to-Disk SHA-256 Verification</h3>
+        <p>Verify every single transferred file against the source folder in fast parallel batches:</p>
+        <div class="code-box"><button class="copy-btn" onclick="copyCode(this)">Copy</button>WarpLane-Sender.exe --source "D:\FolderToSend" --server "http://192.168.1.50:8899" --token "YOUR_TOKEN" --verify-only</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="compare">
+  <div class="container">
+    <h2 class="sec-title">How WarpLane Compares</h2>
+    <p class="sec-sub">Designed specifically for high-throughput LAN, Wi-Fi, and Site-to-Site VPN bulk transfers.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Capability</th>
+            <th>WarpLane</th>
+            <th>SMB / Explorer</th>
+            <th>Robocopy</th>
+            <th>SCP / SFTP</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Small-File Batching (5,000+ files)</td><td class="yes">WPL1 Binary Bundles</td><td class="no">Stalls on RTT</td><td>Moderate</td><td class="no">Very Slow</td></tr>
+          <tr><td>Multi-Stream Striping Inside 1 Large File</td><td class="yes">16 MiB Parallel Chunks</td><td>SMB Multichannel only</td><td class="no">No</td><td class="no">No</td></tr>
+          <tr><td>Exact Mid-File Resume on Drop / Reboot</td><td class="yes">Chunk-Level SQLite WAL</td><td class="no">Restarts File</td><td>Slow (/Z)</td><td class="no">Restarts File</td></tr>
+          <tr><td>In-Flight SHA-256 Integrity Check</td><td class="yes">Every Chunk &amp; File</td><td class="no">No</td><td class="no">No</td><td>Transport Only</td></tr>
+          <tr><td>Adaptive Compression (Skips Archives)</td><td class="yes">32 KiB Entropy Probe</td><td class="no">No</td><td class="no">No</td><td>All-or-Nothing</td></tr>
+          <tr><td>Built-In Live Dashboard &amp; Speedtest</td><td class="yes">Included</td><td class="no">No</td><td class="no">No</td><td class="no">No</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="container foot-inner">
+    <div><strong>WarpLane</strong> &bull; Open Source under MIT License</div>
+    <div style="display:flex; gap:18px;">
+      <a href="https://github.com/evilphilosopher/warplane">Repository</a>
+      <a href="https://github.com/evilphilosopher/warplane/releases">Releases</a>
+      <a href="https://github.com/evilphilosopher/warplane/issues">Issues</a>
+      <a href="https://github.com/evilphilosopher/warplane/blob/main/SECURITY.md">Security</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+function openTab(id, btn) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tab-' + id).classList.add('active');
+}
+function copyCode(btn) {
+  const box = btn.parentElement;
+  const text = box.innerText.replace(/^Copy\s*|^Copied!\s*/, '').trim();
+  navigator.clipboard.writeText(text).then(() => {
+    btn.textContent = 'Copied!';
+    setTimeout(() => btn.textContent = 'Copy', 1400);
+  });
+}
+</script>
+</body>
+</html>
