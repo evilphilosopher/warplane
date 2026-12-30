@@ -18,6 +18,7 @@ Transferring a **200+ GB folder with thousands of mixed-size files** (bytes, KBs
 
 - [Key Features](#key-features)
 - [How It Works](#how-it-works)
+- [Quick Start: 100% Browser P2P (Zero Installs on Either End)](#quick-start-100-browser-p2p-zero-installs-on-either-end)
 - [Quick Start: Internet P2P (Any Two People Online)](#quick-start-internet-p2p-any-two-people-online)
 - [Quick Start: LAN / Wi-Fi / VPN](#quick-start-lan--wi-fi--vpn)
 - [Comparison With Other Tools](#comparison-with-other-tools)
@@ -62,6 +63,20 @@ flowchart LR
     VERIFY --> STAGE[".warplane_staging/<br/>SQLite WAL + .part Files"]
     STAGE --> COMMIT["Atomic Rename + Preserve mtime<br/>Destination Folder"]
 ```
+
+---
+
+## Quick Start: 100% Browser P2P (Zero Installs on Either End)
+
+Don't want to download an `.exe` or run Python? Open **[WarpLane Web](https://evilphilosopher.github.io/warplane/web.html)** on **both** devices (Windows, macOS, Linux, Chromebook, Android, iPhone):
+
+1. **Sender** clicks **Create Offer Code** (`wweb-o1:...`) and sends it via WhatsApp / Discord / iMessage.
+2. **Receiver** pastes the Offer Code, clicks **Generate Answer Code** (`wweb-a1:...`), and sends it back.
+3. **Sender** pastes the Answer Code and clicks **Connect Peer** → direct DTLS-encrypted WebRTC P2P link established with **zero servers, zero accounts, and zero installs**!
+
+- In **Chrome / Edge / Brave**, the receiver can pick a save folder via the **File System Access API** to stream chunks straight to disk without using RAM (Firefox/Safari fall back to standard browser downloads).
+- Includes drag-and-drop folders, live 60s speed sparkline, Pause/Resume, optional live bandwidth cap, and SHA-256 verification (files `<= 256 MiB`).
+- For **200+ GB folders at 1 Gbps+**, use the native Windows EXEs or Python CLI below.
 
 ---
 

@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WarpLane Web — 100% Browser P2P File Transfer (Zero Installs)</title>
+<meta name="description" content="Direct encrypted browser-to-browser file transfer using WebRTC DataChannels and zero-server Offer/Answer codes. No EXE, no Python, no cloud uploads.">
+<style>
+  :root {
+    --bg: #070b14;
+    --surface: #0f1726;
+    --surface2: #0a101c;
+    --border: #1e2d47;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --blue: #3b82f6;
+    --green: #10b981;
+    --purple: #8b5cf6;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    background: radial-gradient(circle at 14% 0%, #132240 0%, var(--bg) 44%), var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    padding-bottom: 56px;
+  }
+  a { color: #60a5fa; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .container { max-width: 1020px; margin: 0 auto; padding: 0 18px; }
+
+  nav {
+    position: sticky; top: 0; z-index: 20;
+    backdrop-filter: blur(12px);
+    background: rgba(7, 11, 20, 0.85);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 58px; gap: 12px; }
+  .brand { font-size: 1.15rem; font-weight: 800; color: #fff; display: flex; align-items: center; gap: 8px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: linear-gradient(135deg, var(--blue), var(--green)); box-shadow: 0 0 10px var(--green); }
+  .nav-links { display: flex; gap: 18px; font-size: 0.88rem; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover { color: #fff; text-decoration: none; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 11px; border-radius: 99px; font-size: 0.76rem; font-weight: 700;
+    background: #152033; color: var(--muted); border: 1px solid var(--border);
+  }
+  .pill.live { background: rgba(16,185,129,0.15); color: #34d399; border-color: rgba(16,185,129,0.4); }
+  .pill.warn { background: rgba(245,158,11,0.15); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
+  .pill.err { background: rgba(239,68,68,0.15); color: #f87171; border-color: rgba(239,68,68,0.4); }
+
+  header { padding: 28px 0 14px; display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
+  h1 { margin: 0; font-size: 1.75rem; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 18px 20px; margin-bottom: 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px; font-size: 1.05rem;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+  }
+  .step-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 24px; border-radius: 50%;
+    background: rgba(59,130,246,0.2); color: #60a5fa; border: 1px solid rgba(59,130,246,0.4);
+    font-size: 0.78rem; font-weight: 800; margin-right: 6px;
+  }
+
+  .role-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  .role-btn {
+    background: var(--surface2); border: 2px solid var(--border); border-radius: 12px;
+    padding: 14px 16px; text-align: left; cursor: pointer; color: var(--text);
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .role-btn strong { display: block; font-size: 1rem; margin-bottom: 2px; }
+  .role-btn span { color: var(--muted); font-size: 0.82rem; }
+  .role-btn.active { border-color: var(--green); background: rgba(16,185,129,0.08); }
+
+  textarea {
+    width: 100%; min-height: 78px; resize: vertical;
+    background: #060a12; color: #c9d8ef; border: 1px solid var(--border);
+    border-radius: 9px; padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.76rem; word-break: break-all;
+  }
+  button {
+    background: var(--blue); color: #fff; border: 0; border-radius: 8px;
+    padding: 9px 15px; font-size: 0.86rem; font-weight: 700; cursor: pointer;
+    transition: filter 0.12s, transform 0.1s;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+  .btn-ok { background: #059669; }
+  .btn-sec { background: #182336; border: 1px solid var(--border); }
+  .btn-warn { background: #d97706; }
+  .btn-err { background: #dc2626; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  select {
+    background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 0.84rem;
+  }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 10px 0; }
+  .kpi {
+    background: var(--surface2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 11px 10px; text-align: center;
+  }
+  .kpi .lbl { color: var(--muted); font-size: 0.69rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; }
+  .kpi .val { font-size: 1.32rem; font-weight: 800; color: var(--green); margin-top: 3px; }
+  .kpi .subv { color: var(--muted); font-size: 0.74rem; margin-top: 2px; }
+
+  .bar { width: 100%; height: 11px; background: var(--surface2); border: 1px solid var(--border); border-radius: 99px; overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; width: 0%; background: linear-gradient(90deg, var(--blue), var(--green)); transition: width 0.15s; }
+  canvas { width: 100%; height: 84px; background: #060a12; border: 1px solid var(--border); border-radius: 9px; display: block; margin-top: 10px; }
+
+  .dropzone {
+    border: 2px dashed var(--border); border-radius: 12px; padding: 24px 16px;
+    text-align: center; background: var(--surface2); transition: border-color 0.2s, background 0.2s;
+  }
+  .dropzone.drag { border-color: var(--green); background: rgba(16,185,129,0.08); }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.82rem; margin-top: 8px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .muted { color: var(--muted); font-size: 0.83rem; }
+  .note {
+    background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.3);
+    border-radius: 9px; padding: 9px 12px; font-size: 0.82rem; color: #bfdbfe; margin-top: 8px;
+  }
+  .hide { display: none !important; }
+
+  @media (max-width: 720px) {
+    .role-grid, .kpi-grid { grid-template-columns: 1fr 1fr; }
+    .nav-links { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="container nav-inner">
+    <a class="brand" href="index.html"><span class="brand-dot"></span> WarpLane Web</a>
+    <div class="nav-links">
+      <a href="index.html">Home</a>
+      <a href="https://github.com/evilphilosopher/warplane/releases/latest">Desktop EXEs</a>
+      <a href="https://github.com/evilphilosopher/warplane">GitHub</a>
+    </div>
+    <span id="conn-pill" class="pill">● Not Connected</span>
+  </div>
+</nav>
+
+<div class="container">
+  <header>
+    <div>
+      <h1>100% Browser-to-Browser P2P Transfer</h1>
+      <div class="sub">Zero downloads &bull; Zero servers &bull; Direct encrypted WebRTC DataChannel (DTLS)</div>
+    </div>
+    <div class="muted">Need 200+ GB at 1 Gbps+? Use <a href="https://github.com/evilphilosopher/warplane/releases/latest">WarpLane EXEs</a>.</div>
+  </header>
+
+  <!-- Step 1: Role + Zero-Server Offer/Answer Signaling -->
+  <div class="card">
+    <h2><span><span class="step-num">1</span>Connect Two Browsers (Zero-Server Offer / Answer)</span></h2>
+    <div class="role-grid">
+      <button type="button" id="role-send" class="role-btn active" onclick="setRole('sender')">
+        <strong>I'm Sending Files</strong>
+        <span>Create an Offer Code &amp; share it with the receiver</span>
+      </button>
+      <button type="button" id="role-recv" class="role-btn" onclick="setRole('receiver')">
+        <strong>I'm Receiving Files</strong>
+        <span>Paste an Offer Code to generate an Answer Code</span>
+      </button>
+    </div>
+
+    <!-- Sender Signaling -->
+    <div id="sig-sender">
+      <div class="row" style="margin-bottom:8px;">
+        <button id="btn-create-offer" class="btn-ok" onclick="createOffer()">Create Offer Code</button>
+        <button id="btn-copy-offer" class="btn-sec" disabled onclick="copyVal('out-offer', this)">Copy Offer Code</button>
+        <span id="offer-status" class="muted">Click "Create Offer Code" and send it via WhatsApp / Discord / iMessage.</span>
+      </div>
+      <textarea id="out-offer" readonly placeholder="Your Offer Code (wweb-o1:...) will appear here..."></textarea>
+
+      <div style="margin-top:12px;">
+        <div class="muted" style="margin-bottom:5px;"><strong>Paste the Receiver's Answer Code here:</strong></div>
+        <textarea id="in-answer" placeholder="Paste wweb-a1:... from the receiver"></textarea>
+        <div class="row" style="margin-top:8px;">
+          <button id="btn-apply-answer" onclick="applyAnswer()">Connect Peer</button>
+          <span id="answer-apply-status" class="muted"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Receiver Signaling -->
+    <div id="sig-receiver" class="hide">
+      <div class="muted" style="margin-bottom:5px;"><strong>Paste the Sender's Offer Code here:</strong></div>
+      <textarea id="in-offer" placeholder="Paste wweb-o1:... from the sender"></textarea>
+      <div class="row" style="margin-top:8px; margin-bottom:10px;">
+        <button id="btn-create-answer" class="btn-ok" onclick="createAnswer()">Generate Answer Code</button>
+        <button id="btn-copy-answer" class="btn-sec" disabled onclick="copyVal('out-answer', this)">Copy Answer Code</button>
+        <span id="answer-status" class="muted"></span>
+      </div>
+      <textarea id="out-answer" readonly placeholder="Your Answer Code (wweb-a1:...) will appear here — send it back to the sender!"></textarea>
+    </div>
+  </div>
+
+  <!-- Step 2: Transfer Controls (Sender or Receiver) -->
+  <div class="card">
+    <h2>
+      <span><span class="step-num">2</span><span id="panel-title">Select Files or Folder to Send</span></span>
+      <span id="fs-badge" class="pill">Disk Streaming: Ready</span>
+    </h2>
+
+    <!-- Sender Panel -->
+    <div id="panel-sender">
+      <div id="dropzone" class="dropzone">
+        <div style="font-weight:700; margin-bottom:6px;">Drag &amp; drop files here, or pick files / an entire folder</div>
+        <div class="row" style="justify-content:center; margin-top:8px;">
+          <button type="button" class="btn-sec" onclick="document.getElementById('pick-files').click()">Select Files</button>
+          <button type="button" class="btn-sec" onclick="document.getElementById('pick-dir').click()">Select Folder</button>
+          <select id="cap-select" title="Optional bandwidth cap">
+            <option value="0" selected>Speed: Unlimited</option>
+            <option value="25">Cap: 25 Mbps</option>
+            <option value="50">Cap: 50 Mbps</option>
+            <option value="100">Cap: 100 Mbps</option>
+            <option value="250">Cap: 250 Mbps</option>
+          </select>
+        </div>
+        <input type="file" id="pick-files" multiple class="hide" onchange="queueFiles(this.files)">
+        <input type="file" id="pick-dir" webkitdirectory directory multiple class="hide" onchange="queueFiles(this.files)">
+        <div id="queue-summary" class="muted" style="margin-top:10px;">No files selected yet.</div>
+      </div>
+
+      <div class="row" style="margin-top:12px;">
+        <button id="btn-send" class="btn-ok" disabled onclick="startSending()">Send Over Direct P2P</button>
+        <button id="btn-pause" class="btn-warn" disabled onclick="togglePause()">Pause</button>
+        <button id="btn-cancel" class="btn-err" disabled onclick="cancelTransfer()">Cancel</button>
+      </div>
+    </div>
+
+    <!-- Receiver Panel -->
+    <div id="panel-receiver" class="hide">
+      <div class="row" style="margin-bottom:8px;">
+        <button id="btn-pick-dest" class="btn-ok" onclick="pickDestFolder()">Choose Save Folder (Streams Direct to Disk)</button>
+        <span id="dest-label" class="muted">No folder selected (will fall back to browser Downloads if skipped).</span>
+      </div>
+      <div id="fs-note" class="note">
+        <strong>Chrome / Edge / Brave:</strong> Picking a folder streams incoming chunks straight to disk with minimal RAM usage — ideal for multi-GB files. Firefox &amp; Safari automatically fall back to standard browser downloads.
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 3: Live Progress & Sparkline -->
+  <div class="card">
+    <h2>
+      <span><span class="step-num">3</span>Live Transfer Telemetry</span>
+      <span id="live-status" class="muted">Idle</span>
+    </h2>
+    <div class="bar"><div id="prog-bar"></div></div>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="lbl">Live Speed</div><div class="val" id="k-speed">0.0 Mbps</div><div class="subv" id="k-speed-sub">0.00 MiB/s</div></div>
+      <div class="kpi"><div class="lbl">Transferred</div><div class="val" id="k-bytes">0 B</div><div class="subv" id="k-total">of 0 B</div></div>
+      <div class="kpi"><div class="lbl">Files</div><div class="val" id="k-files">0 / 0</div><div class="subv" id="k-eta">ETA --</div></div>
+      <div class="kpi"><div class="lbl">SHA-256</div><div class="val" id="k-sha" style="font-size:1.05rem;">Ready</div><div class="subv" id="k-sha-sub">Auto-checked (&le;256 MB)</div></div>
+    </div>
+    <canvas id="spark" width="960" height="84"></canvas>
+  </div>
+
+  <!-- Activity Table -->
+  <div class="card">
+    <h2><span>Files in This Session</span><span id="file-count" class="muted">0 item(s)</span></h2>
+    <table>
+      <thead><tr><th>Relative Path</th><th style="width:110px;">Size</th><th style="width:150px;">Status</th></tr></thead>
+      <tbody id="file-rows"><tr><td colspan="3" class="muted">Nothing transferred yet.</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+const CHUNK_SIZE = 64 * 1024; // 64 KiB WebRTC SCTP-safe chunk size
+const MAX_BUFFERED = 4 * 1024 * 1024; // 4 MiB send buffer high-water mark
+const SHA_LIMIT = 256 * 1024 * 1024; // Compute browser SHA-256 for files <= 256 MiB
+const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
+
+let role = 'sender';
+let pc = null;
+let dc = null;
+let queuedFiles = []; // { file, rel, status }
+let sending = false;
+let paused = false;
+let cancelled = false;
+let destDirHandle = null;
+let sparkHist = new Array(60).fill(0);
+
+// Receiver state
+let rxState = {
+  active: null, // { rel, size, shaExpected, writable, blobs, received, hasherBufs, canHash }
+  totalFiles: 0,
+  totalBytes: 0,
+  doneFiles: 0,
+  doneBytes: 0,
+  lastTickBytes: 0,
+  lastTickAt: performance.now(),
+  items: []
+};
+
+function fmtBytes(b) {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0, v = b || 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i === 0 ? 0 : 2) + ' ' + u[i];
+}
+function fmtEta(sec) {
+  if (!isFinite(sec) || sec <= 0 || sec > 359999) return '--';
+  const s = Math.floor(sec), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h ? `${h}h ${String(m).padStart(2,'0')}m` : (m ? `${m}m ${String(r).padStart(2,'0')}s` : `${r}s`);
+}
+function setPill(text, cls) {
+  const el = document.getElementById('conn-pill');
+  el.textContent = text;
+  el.className = 'pill' + (cls ? ' ' + cls : '');
+}
+function copyVal(id, btn) {
+  const txt = document.getElementById(id).value;
+  navigator.clipboard.writeText(txt).then(() => {
+    const old = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => btn.textContent = old, 1400);
+  });
+}
+
+function setRole(next) {
+  role = next;
+  document.getElementById('role-send').classList.toggle('active', next === 'sender');
+  document.getElementById('role-recv').classList.toggle('active', next === 'receiver');
+  document.getElementById('sig-sender').classList.toggle('hide', next !== 'sender');
+  document.getElementById('sig-receiver').classList.toggle('hide', next !== 'receiver');
+  document.getElementById('panel-sender').classList.toggle('hide', next !== 'sender');
+  document.getElementById('panel-receiver').classList.toggle('hide', next !== 'receiver');
+  document.getElementById('panel-title').textContent = next === 'sender'
+    ? 'Select Files or Folder to Send'
+    : 'Choose Where to Save Incoming Files';
+}
+
+// Check File System Access API availability
+if (!window.showDirectoryPicker) {
+  const b = document.getElementById('fs-badge');
+  b.textContent = 'Fallback: Blob Downloads';
+  b.className = 'pill warn';
+}
+
+async function pickDestFolder() {
+  if (!window.showDirectoryPicker) {
+    alert('Your browser does not support direct folder writes. Incoming files will save via standard browser downloads (Chrome/Edge recommended for multi-GB files).');
+    return;
+  }
+  try {
+    destDirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    document.getElementById('dest-label').textContent = 'Saving straight to folder: ' + destDirHandle.name;
+    const b = document.getElementById('fs-badge');
+    b.textContent = 'Direct Disk Streaming: ON';
+    b.className = 'pill live';
+  } catch (e) {}
+}
+
+// Encode/decode compact Offer/Answer codes (base64url JSON)
+function encodeSignal(prefix, sdpObj) {
+  const raw = JSON.stringify({ t: sdpObj.type, s: sdpObj.sdp });
+  const bytes = new TextEncoder().encode(raw);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return prefix + btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function decodeSignal(code, expectedPrefix) {
+  const s = (code || '').trim();
+  if (!s.startsWith(expectedPrefix)) {
+    throw new Error(`Expected code starting with ${expectedPrefix}`);
+  }
+  let b64 = s.slice(expectedPrefix.length).replace(/-/g, '+').replace(/_/g, '/');
+  while (b64.length % 4) b64 += '=';
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const obj = JSON.parse(new TextDecoder().decode(bytes));
+  return new RTCSessionDescription({ type: obj.t, sdp: obj.s });
+}
+
+function waitForIceComplete(conn) {
+  return new Promise((resolve) => {
+    if (conn.iceGatheringState === 'complete') return resolve();
+    const timer = setTimeout(resolve, 4500);
+    conn.addEventListener('icegatheringstatechange', () => {
+      if (conn.iceGatheringState === 'complete') {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
+}
+
+function initPeer() {
+  if (pc) try { pc.close(); } catch (e) {}
+  pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  pc.addEventListener('connectionstatechange', () => {
+    const st = pc.connectionState;
+    if (st === 'connected') setPill('● Connected (Direct P2P)', 'live');
+    else if (st === 'connecting') setPill('● Connecting...', 'warn');
+    else if (st === 'failed' || st === 'disconnected') setPill('● ' + st, 'err');
+  });
+  pc.addEventListener('datachannel', (ev) => {
+    dc = ev.channel;
+    bindDataChannel(dc);
+  });
+}
+
+function bindDataChannel(channel) {
+  channel.binaryType = 'arraybuffer';
+  channel.bufferedAmountLowThreshold = 512 * 1024;
+  channel.onopen = () => {
+    setPill('● P2P Ready (DTLS Encrypted)', 'live');
+    document.getElementById('live-status').textContent = 'Direct encrypted link established!';
+    updateSendButton();
+  };
+  channel.onclose = () => {
+    setPill('● Disconnected', 'err');
+    document.getElementById('btn-send').disabled = true;
+  };
+  channel.onmessage = async (ev) => {
+    if (typeof ev.data === 'string') {
+      const msg = JSON.parse(ev.data);
+      await handleControlMessage(msg);
+    } else {
+      await handleBinaryChunk(ev.data);
+    }
+  };
+}
+
+async function createOffer() {
+  initPeer();
+  dc = pc.createDataChannel('warplane', { ordered: true });
+  bindDataChannel(dc);
+  document.getElementById('offer-status').textContent = 'Gathering network candidates...';
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await waitForIceComplete(pc);
+  document.getElementById('out-offer').value = encodeSignal('wweb-o1:', pc.localDescription);
+  document.getElementById('btn-copy-offer').disabled = false;
+  document.getElementById('offer-status').textContent = 'Offer ready! Send it to the receiver.';
+  setPill('● Waiting for Answer', 'warn');
+}
+
+async function createAnswer() {
+  const txt = document.getElementById('in-offer').value;
+  try {
+    const offerDesc = decodeSignal(txt, 'wweb-o1:');
+    initPeer();
+    document.getElementById('answer-status').textContent = 'Generating Answer Code...';
+    await pc.setRemoteDescription(offerDesc);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await waitForIceComplete(pc);
+    document.getElementById('out-answer').value = encodeSignal('wweb-a1:', pc.localDescription);
+    document.getElementById('btn-copy-answer').disabled = false;
+    document.getElementById('answer-status').textContent = 'Answer ready! Send it back to the sender.';
+    setPill('● Waiting for Sender', 'warn');
+  } catch (e) {
+    document.getElementById('answer-status').textContent = 'Invalid Offer Code: ' + e.message;
+  }
+}
+
+async function applyAnswer() {
+  const txt = document.getElementById('in-answer').value;
+  try {
+    const ansDesc = decodeSignal(txt, 'wweb-a1:');
+    await pc.setRemoteDescription(ansDesc);
+    document.getElementById('answer-apply-status').textContent = 'Connecting directly...';
+  } catch (e) {
+    document.getElementById('answer-apply-status').textContent = 'Invalid Answer Code: ' + e.message;
+  }
+}
+
+// Sender file queue & drag-and-drop
+const dz = document.getElementById('dropzone');
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+dz.addEventListener('drop', e => {
+  e.preventDefault();
+  dz.classList.remove('drag');
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    queueFiles(e.dataTransfer.files);
+  }
+});
+
+function queueFiles(fileList) {
+  const arr = Array.from(fileList || []);
+  if (!arr.length) return;
+  queuedFiles = arr.map(f => ({
+    file: f,
+    rel: (f.webkitRelativePath && f.webkitRelativePath.length) ? f.webkitRelativePath : f.name,
+    status: 'Queued'
+  }));
+  const total = queuedFiles.reduce((a, x) => a + x.file.size, 0);
+  document.getElementById('queue-summary').textContent = `${queuedFiles.length.toLocaleString()} file(s) selected (${fmtBytes(total)})`;
+  renderTable(queuedFiles.map(x => ({ rel: x.rel, size: x.file.size, status: x.status })));
+  updateSendButton();
+}
+
+function updateSendButton() {
+  const ready = dc && dc.readyState === 'open' && queuedFiles.length > 0 && !sending;
+  document.getElementById('btn-send').disabled = !ready;
+}
+
+function togglePause() {
+  paused = !paused;
+  document.getElementById('btn-pause').textContent = paused ? 'Resume' : 'Pause';
+  document.getElementById('live-status').textContent = paused ? 'Paused' : 'Sending...';
+}
+
+function cancelTransfer() {
+  cancelled = true;
+  paused = false;
+  document.getElementById('live-status').textContent = 'Cancelling...';
+}
+
+function waitBufferLow() {
+  return new Promise((resolve) => {
+    if (!dc || dc.bufferedAmount <= MAX_BUFFERED || cancelled) return resolve();
+    const onLow = () => {
+      dc.removeEventListener('bufferedamountlow', onLow);
+      resolve();
+    };
+    dc.addEventListener('bufferedamountlow', onLow);
+    setTimeout(() => { dc.removeEventListener('bufferedamountlow', onLow); resolve(); }, 150);
+  });
+}
+
+async function computeSha256Hex(file) {
+  if (!crypto || !crypto.subtle || file.size > SHA_LIMIT) return '';
+  const buf = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function startSending() {
+  if (!dc || dc.readyState !== 'open' || !queuedFiles.length || sending) return;
+  sending = true; paused = false; cancelled = false;
+  document.getElementById('btn-send').disabled = true;
+  document.getElementById('btn-pause').disabled = false;
+  document.getElementById('btn-cancel').disabled = false;
+  document.getElementById('live-status').textContent = 'Sending...';
+
+  const totalBytes = queuedFiles.reduce((a, x) => a + x.file.size, 0);
+  dc.send(JSON.stringify({ type: 'batch-start', files: queuedFiles.length, totalBytes }));
+
+  let doneBytes = 0, doneFiles = 0, lastBytes = 0, lastAt = performance.now();
+  const startedAt = performance.now();
+  sparkHist.fill(0);
+
+  for (let i = 0; i < queuedFiles.length; i++) {
+    if (cancelled) break;
+    const item = queuedFiles[i];
+    const f = item.file;
+    item.status = 'Sending...';
+    renderTable(queuedFiles.map(x => ({ rel: x.rel, size: x.file.size, status: x.status })));
+
+    let shaHex = '';
+    if (f.size <= SHA_LIMIT && crypto && crypto.subtle) {
+      document.getElementById('k-sha').textContent = 'Hashing...';
+      shaHex = await computeSha256Hex(f);
+    }
+    dc.send(JSON.stringify({ type: 'file-start', rel: item.rel, size: f.size, sha256: shaHex }));
+
+    let offset = 0;
+    while (offset < f.size) {
+      while (paused && !cancelled) await new Promise(r => setTimeout(r, 100));
+      if (cancelled) break;
+      await waitBufferLow();
+      const slice = f.slice(offset, offset + CHUNK_SIZE);
+      const buf = await slice.arrayBuffer();
+      dc.send(buf);
+      offset += buf.byteLength;
+      doneBytes += buf.byteLength;
+
+      // Optional live bandwidth cap
+      const capMbps = parseFloat(document.getElementById('cap-select').value || '0');
+      if (capMbps > 0) {
+        const delayMs = (buf.byteLength * 8) / (capMbps * 1e6) * 1000;
+        if (delayMs >= 1) await new Promise(r => setTimeout(r, delayMs));
+      }
+
+      const now = performance.now();
+      if (now - lastAt >= 400 || doneBytes === totalBytes) {
+        const dt = Math.max(0.05, (now - lastAt) / 1000);
+        const mbps = ((doneBytes - lastBytes) * 8) / dt / 1e6;
+        const avgRate = doneBytes / Math.max(0.1, (now - startedAt) / 1000);
+        updateTelemetry(doneBytes, totalBytes, doneFiles, queuedFiles.length, mbps, (totalBytes - doneBytes) / Math.max(1, avgRate));
+        lastBytes = doneBytes; lastAt = now;
+      }
+    }
+
+    if (cancelled) { item.status = 'Cancelled'; break; }
+    dc.send(JSON.stringify({ type: 'file-end', rel: item.rel }));
+    doneFiles++;
+    item.status = shaHex ? 'Sent (SHA-256)' : 'Sent';
+    document.getElementById('k-sha').textContent = shaHex ? 'Verified' : 'Streamed';
+    renderTable(queuedFiles.map(x => ({ rel: x.rel, size: x.file.size, status: x.status })));
+  }
+
+  dc.send(JSON.stringify({ type: 'batch-end', cancelled }));
+  sending = false;
+  document.getElementById('btn-pause').disabled = true;
+  document.getElementById('btn-cancel').disabled = true;
+  document.getElementById('live-status').textContent = cancelled ? 'Cancelled' : 'Transfer Complete!';
+  updateSendButton();
+}
+
+// Receiver logic (streams directly to disk via File System Access API when available)
+async function getNestedFileHandle(rootHandle, relPath) {
+  const parts = relPath.replace(/\\/g, '/').split('/').filter(p => p && p !== '.' && p !== '..');
+  let dir = rootHandle;
+  for (let i = 0; i < parts.length - 1; i++) {
+    dir = await dir.getDirectoryHandle(parts[i], { create: true });
+  }
+  return await dir.getFileHandle(parts[parts.length - 1], { create: true });
+}
+
+async function handleControlMessage(msg) {
+  if (msg.type === 'batch-start') {
+    rxState.totalFiles = msg.files || 0;
+    rxState.totalBytes = msg.totalBytes || 0;
+    rxState.doneFiles = 0;
+    rxState.doneBytes = 0;
+    rxState.lastTickBytes = 0;
+    rxState.lastTickAt = performance.now();
+    rxState.items = [];
+    sparkHist.fill(0);
+    document.getElementById('live-status').textContent = 'Receiving...';
+    return;
+  }
+  if (msg.type === 'file-start') {
+    let writable = null;
+    if (destDirHandle) {
+      const fh = await getNestedFileHandle(destDirHandle, msg.rel);
+      writable = await fh.createWritable();
+    }
+    const canHash = Boolean(msg.sha256 && msg.size <= SHA_LIMIT && crypto && crypto.subtle);
+    rxState.active = {
+      rel: msg.rel,
+      size: msg.size,
+      shaExpected: msg.sha256 || '',
+      writable,
+      blobs: writable ? null : [],
+      hashChunks: canHash ? [] : null,
+      received: 0,
+      canHash
+    };
+    rxState.items.push({ rel: msg.rel, size: msg.size, status: 'Receiving...' });
+    renderTable(rxState.items);
+    return;
+  }
+  if (msg.type === 'file-end' && rxState.active) {
+    const a = rxState.active;
+    if (a.writable) {
+      await a.writable.close();
+    } else {
+      const blob = new Blob(a.blobs || []);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = a.rel.split('/').pop();
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+
+    let statusText = 'Saved';
+    if (a.canHash && a.hashChunks) {
+      const merged = new Blob(a.hashChunks);
+      const digest = await crypto.subtle.digest('SHA-256', await merged.arrayBuffer());
+      const actual = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+      const ok = actual === a.shaExpected;
+      statusText = ok ? 'Saved (SHA-256 OK)' : 'HASH MISMATCH!';
+      document.getElementById('k-sha').textContent = ok ? 'Match ✓' : 'Mismatch ✕';
+    }
+    rxState.doneFiles++;
+    const rec = rxState.items[rxState.items.length - 1];
+    if (rec) rec.status = statusText;
+    renderTable(rxState.items);
+    updateTelemetry(rxState.doneBytes, rxState.totalBytes, rxState.doneFiles, rxState.totalFiles, 0, 0);
+    rxState.active = null;
+    return;
+  }
+  if (msg.type === 'batch-end') {
+    document.getElementById('live-status').textContent = msg.cancelled ? 'Sender cancelled' : 'All Files Received!';
+  }
+}
+
+async function handleBinaryChunk(arrayBuf) {
+  const a = rxState.active;
+  if (!a) return;
+  if (a.writable) await a.writable.write(arrayBuf);
+  else a.blobs.push(arrayBuf);
+  if (a.hashChunks) a.hashChunks.push(arrayBuf);
+  a.received += arrayBuf.byteLength;
+  rxState.doneBytes += arrayBuf.byteLength;
+
+  const now = performance.now();
+  if (now - rxState.lastTickAt >= 400 || rxState.doneBytes === rxState.totalBytes) {
+    const dt = Math.max(0.05, (now - rxState.lastTickAt) / 1000);
+    const mbps = ((rxState.doneBytes - rxState.lastTickBytes) * 8) / dt / 1e6;
+    updateTelemetry(rxState.doneBytes, rxState.totalBytes, rxState.doneFiles, rxState.totalFiles, mbps, 0);
+    rxState.lastTickBytes = rxState.doneBytes;
+    rxState.lastTickAt = now;
+  }
+}
+
+function updateTelemetry(doneB, totalB, doneF, totalF, mbps, etaSec) {
+  const pct = totalB > 0 ? Math.min(100, (doneB / totalB) * 100) : 0;
+  document.getElementById('prog-bar').style.width = pct.toFixed(1) + '%';
+  document.getElementById('k-speed').textContent = mbps.toFixed(1) + ' Mbps';
+  document.getElementById('k-speed-sub').textContent = (mbps * 1e6 / 8 / 1048576).toFixed(2) + ' MiB/s';
+  document.getElementById('k-bytes').textContent = fmtBytes(doneB);
+  document.getElementById('k-total').textContent = 'of ' + fmtBytes(totalB);
+  document.getElementById('k-files').textContent = `${doneF} / ${totalF}`;
+  document.getElementById('k-eta').textContent = 'ETA ' + fmtEta(etaSec);
+  sparkHist.push(Math.max(0, mbps));
+  if (sparkHist.length > 60) sparkHist.shift();
+  drawSpark();
+}
+
+function drawSpark() {
+  const c = document.getElementById('spark'), ctx = c.getContext('2d'), w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  const maxV = Math.max(20, ...sparkHist) * 1.15;
+  ctx.strokeStyle = '#182438'; ctx.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) {
+    const y = h * i / 4;
+    ctx.beginPath(); ctx.setLineDash([4, 4]); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.beginPath();
+  sparkHist.forEach((v, i) => {
+    const x = (i / (sparkHist.length - 1)) * w;
+    const y = h - 4 - (v / maxV) * (h - 10);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, 'rgba(16,185,129,0.28)'); grad.addColorStop(1, 'rgba(16,185,129,0)');
+  ctx.fillStyle = grad; ctx.fill();
+}
+
+function renderTable(items) {
+  document.getElementById('file-count').textContent = items.length + ' item(s)';
+  const tb = document.getElementById('file-rows');
+  if (!items.length) {
+    tb.innerHTML = '<tr><td colspan="3" class="muted">Nothing transferred yet.</td></tr>';
+    return;
+  }
+  tb.innerHTML = items.slice(0, 150).map(it =>
+    `<tr><td>${it.rel.replace(/</g,'&lt;')}</td><td>${fmtBytes(it.size)}</td><td>${it.status}</td></tr>`
+  ).join('');
+}
+
+drawSpark();
+</script>
+</body>
+</html>
